@@ -29,9 +29,10 @@ imagedefinitions.json:
 	echo '[{"name":"${ECS_CONTAINER_NAME}","imageUri":"${IMAGE_NAME}:${BUILD_LABEL}"}]' > imagedefinitions.json
 
 test:
-	pip install -q . pytest
-	python -m pytest -q tests
+	hatch run test
 
 # Used by other ECS services but not implemented yet
 docker-smoketest:
 	echo "Smoketest not yet implemented"
+
+.PHONY: docker-build docker-push test docker-smoketest
