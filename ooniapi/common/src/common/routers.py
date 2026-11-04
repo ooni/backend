@@ -10,18 +10,25 @@ ISO_FORMAT_DATE = "%Y-%m-%d"
 class BaseModel(PydandicBaseModel):
     @field_serializer("*", when_used="json")
     def serialize_json(self, v):
-        # Note: datetime is a subclass of date, so check datetime first.
-        if isinstance(v, datetime):
-            # If you always want "...Z", normalize to UTC.
-            if v.tzinfo is None:
-                v = v.replace(tzinfo=timezone.utc)
-            else:
-                v = v.astimezone(timezone.utc)
+        # A field serializer sees the whole field, so it formats the dates in
+        # a list or dict field too, as json_encoders did. A field's own
+        # @field_serializer in a subclass takes precedence over this one.
+        return _format_dates(v)
 
-            # Your format includes microseconds + trailing Z
-            return v.strftime(ISO_FORMAT_DATETIME)
 
-        if isinstance(v, date):
-            return v.strftime(ISO_FORMAT_DATE)
-
-        return v
+def _format_dates(v):
+    # datetime is a subclass of date, so check datetime first
+    if isinstance(v, datetime):
+        # naive datetimes are UTC
+        if v.tzinfo is None:
+            v = v.replace(tzinfo=timezone.utc)
+        else:
+            v = v.astimezone(timezone.utc)
+        return v.strftime(ISO_FORMAT_DATETIME)
+    if isinstance(v, date):
+        return v.strftime(ISO_FORMAT_DATE)
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return [_format_dates(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _format_dates(x) for k, x in v.items()}
+    return v
