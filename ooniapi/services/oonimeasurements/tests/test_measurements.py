@@ -840,8 +840,8 @@ def test_get_measurement_meta_outcome_from_analysis(client):
     [
         ("20261102235959.421505_IT_webconnectivity_ffc43f72327e9e92", "ok"),
         ("20261102230525.945442_IT_webconnectivity_304a9635f7c75acc", "anomaly"),
-        # dns blocked, tcp and tls ok
-        ("20261102235959.049245_IT_webconnectivity_f56830cb94c52473", "anomaly"),
+        # fastpath confirmed wins over the final analysis anomaly
+        ("20261102235959.049245_IT_webconnectivity_f56830cb94c52473", "confirmed"),
         # fastpath says failed, the final analysis says ok
         ("20261102230555.630901_IT_webconnectivity_6f4be9d2e144d85b", "ok"),
         ("20261102235954.625052_IT_webconnectivity_8f3c70c1d4c17f8e", "down"),
@@ -862,7 +862,8 @@ def test_get_measurement_meta_outcomes(client, uid, outcome):
         ("f", "f", "f", "ok"),
         ("t", "f", "f", "anomaly"),
         ("t", "t", "f", "confirmed"),
-        ("t", "t", "t", "failed"),
+        ("t", "f", "t", "failed"),
+        ("t", "t", "t", "confirmed"),
     ],
 )
 def test_get_measurement_outcome_fastpath_only(db, anomaly, confirmed, msm_failure, outcome):

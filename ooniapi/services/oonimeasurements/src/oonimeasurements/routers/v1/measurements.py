@@ -492,8 +492,13 @@ def _get_measurement_outcome(
 ) -> MeasurementOutcome:
     """
     Compute outcome, fastpath_analysis, final_analysis and analysis_ready for
-    a fastpath row. The outcome comes from the final analysis when available,
-    and from the fastpath analysis otherwise.
+    a fastpath row. The outcome is CONFIRMED whenever fastpath confirmed
+    blocking. Otherwise it comes from the final analysis when available, and
+    from the fastpath analysis otherwise.
+
+    Fastpath has stronger support for fingerprinting, which is the strongest
+    form of confirmation. When the fastpath shows a confirmation is
+    because it detected a known blocking fingerprint.
     """
     fastpath = _get_fastpath_analysis(msmt_meta)
     final = _get_final_analysis(db, msmt_meta["measurement_uid"])
@@ -501,18 +506,19 @@ def _get_measurement_outcome(
     # tests without delayed analysis are ready with the fastpath analysis only
     analysis_ready = final is not None or not analysis_supported
 
-    if fastpath.failure:
-        fastpath_outcome = MsmtOutcome.FAILED
-    elif fastpath.confirmed:
+    if fastpath.confirmed:
         fastpath_outcome = MsmtOutcome.CONFIRMED
+    elif fastpath.failure:
+        fastpath_outcome = MsmtOutcome.FAILED
     elif fastpath.anomaly:
         fastpath_outcome = MsmtOutcome.ANOMALY
     else:
         fastpath_outcome = MsmtOutcome.OK
 
-    # The final analysis is assumed to be right when available
+    # Fastpath confirmation always wins, otherwise the final analysis is
+    # assumed to be right when available
     outcome = fastpath_outcome
-    if final is not None:
+    if final is not None and not fastpath.confirmed:
         layers = (final.dns, final.tcp, final.tls)
         down = max(layer.down for layer in layers)
         ok = max(layer.ok for layer in layers)
