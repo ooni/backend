@@ -221,10 +221,11 @@ def check_ooniauth_health():
     """
     # should be able to handle a credential sign request when restoring from hard-coded credentials
 
-    # These keys are innocuous, just created to test this
+    # These keys are innocuous, just created to test this. They're in the old
+    # (ooniauth-py 0.3.x) format to check that legacy keys still load
     secret_key = "AUGQSPO28+QLlf8fKhQjqAD2Ehjn0Q471Yavs7n0qsYJ0nnZ1G/Y2LqvjC3Stq0o9Ka6lB2Xq9EDIEOFhQsjbQQDAAAAAAAAAGk422WHZ5MEPCTMbaj4sDvW27Yvl+pRzDuuTasyEpIDRCEzgL3tIOErnbYtca/68gHUxIfXRCDtcSMEvxVhSAynRFLeT0pXf5fRFwX4gbzNVgvzh0MthADyh7UUPmj6BQ=="
     public_parameters = "AaJpxHsB+x4axWCrFxohF+ML5inYWbPbVQro9YGxb9NVAcgzlHrnd7PLfwWQe69W3ZLcGe4R/CnbFBwhCfdfvvpCAwAAAAAAAAAkAklNBr7fMUrdkeNT360ZsLTGN8A7kKMX6b60tJ5YCBLJ9QJdwnkp12VHPgND2/chraDFw8snqfq0JDZI2tJ04sqKzWi+y57qzh0HG+pkZ3xe7RceyE4isTs7ZRzriwA="
-    sign_request = "cmMXB7zv9Dw2/BG7Jg6UF4/F1c8/I6L1I/Ho7wgf1l9lAAAAAAAAAAHvLcAyEvy8L82lVWoL1kQq8Okc8vo40oq8DctqvAYcAAIAAAAGaegxFhhwDPfWPET8p2g8nSY2QEVBn21+uLED8ZNFzgbszewhiFlvRAA0unHZ2Ntje0I3rvjJHNmv5eJC2H56"
+    sign_request = "WiWK4efos6lu/fpnsl+JnKLhS0eUuXiiv7QOQ94+xi5gDvUD/B3uWS2aL7DpL1TKYHrTe+UZKTF9miwP7f73ZmcP4uryzDEfFzyEJIce9VMIAo+muPqAaFlVvQ6r0VVmRgHq/yKbPPGaArvbCeO9c9ubAITcvoFZjI13Pf/gSivm"
 
     server = ServerState.from_creds(public_parameters, secret_key)
     server.handle_registration_request(sign_request)
