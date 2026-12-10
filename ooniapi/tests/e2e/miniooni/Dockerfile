@@ -4,6 +4,8 @@
 ARG USERAUTH_MODE=source
 
 FROM golang:1.26-bookworm AS base
+# the Go version PROBE_CLI_REF's go.mod asks for
+ENV GOTOOLCHAIN=auto
 
 ARG PROBE_CLI_REPO=https://github.com/ooni/probe-cli.git
 ARG PROBE_CLI_REF=master
