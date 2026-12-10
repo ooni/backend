@@ -1013,3 +1013,74 @@ def test_prepare_fingerprints():
         ],
         "http": [],
     }
+
+
+@pytest.mark.parametrize("test_name", ["webconnectivity", "web.connectivity", "web-connectivity", "web+connectivity"])
+def test_write_measurement_to_disk(tmp_path, monkeypatch, test_name):
+    monkeypatch.setattr(fp.conf, "msmt_spool_dir", str(tmp_path / "spool"), raising=False)
+    uid = f"20261004120000.123456_IT_{test_name}_0123456789abcdef"
+    fp.write_measurement_to_disk((b"{}", None, uid))
+    written = tmp_path / "spool" / "incoming" / f"2026100412_IT_{test_name}" / f"{uid}.post"
+    assert written.read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize("uid", [
+    # not in the format the API generates: {ts}_{cc}_{test_name}_{hash}
+    "20261004120000.123456_IT_web/connectivity_0123456789abcdef",
+    "20261004120000.123456_IT_web%connectivity_0123456789abcdef",
+    "20261004120000.123456_it_webconnectivity_0123456789abcdef",
+    "20261004120000.123456_IT_webconnectivity_0123456789abcdeg",
+    "20261004120000_IT_webconnectivity_0123456789abcdef",
+])
+def test_write_measurement_to_disk_rejects_bad_uid(tmp_path, monkeypatch, uid):
+    monkeypatch.setattr(fp.conf, "msmt_spool_dir", str(tmp_path / "spool"), raising=False)
+    fp.write_measurement_to_disk((b"{}", None, uid))
+    # nothing is created anywhere under the test directory, not even the spool
+    assert list(tmp_path.rglob("*")) == []
+
+
+# localhttpfeeder: what the API gets back when it posts a measurement
+
+
+def _feeder_post(app, uid="20221121172249.123456_RO_openvpn_0123456789abcdef"):
+    import io
+
+    status = []
+    environ = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": "/" + uid,
+        "wsgi.input": io.BytesIO(b'{"format": "json", "content": {}}'),
+    }
+    app(environ, lambda s, headers: status.append(s))
+    return status[0]
+
+
+def test_feeder_queues_measurement():
+    import multiprocessing as mp
+    from fastpath.localhttpfeeder import make_handler_app
+
+    q = mp.Queue(1)
+    assert _feeder_post(make_handler_app(q)) == "200 OK"
+    assert q.get(timeout=1)[2] == "20221121172249.123456_RO_openvpn_0123456789abcdef"
+
+
+def test_feeder_503_when_queue_is_full(monkeypatch):
+    # With FASTPATH_QUEUE_PUT_TIMEOUT=0 a full queue answers 503 at once, so
+    # the API tries another fastpath or S3 instead of waiting on this one
+    import multiprocessing as mp
+    from unittest.mock import MagicMock
+    import fastpath.localhttpfeeder as feeder
+
+    monkeypatch.setattr(feeder, "QUEUE_PUT_TIMEOUT", 0)
+    metrics = MagicMock()
+    monkeypatch.setattr(feeder, "metrics", metrics)
+    q = mp.Queue(1)
+    app = feeder.make_handler_app(q)
+
+    assert _feeder_post(app) == "200 OK"
+    assert _feeder_post(app) == "503 Service Unavailable"
+    metrics.incr.assert_called_once_with("queue_full")
+
+    # Only the first measurement was queued
+    q.get(timeout=1)
+    assert q.empty()

@@ -15,7 +15,6 @@ dependencies = [
   "urllib3 ~= 2.1.0",
   "python-dateutil ~= 2.8.2",
   "pydantic-settings ~= 2.1.0",
-  "statsd ~= 4.0.1",
   "uvicorn ~= 0.25.0",
   "psycopg2 ~= 2.9.9",
   "httpx ~= 0.26.0",
@@ -46,6 +45,9 @@ classifiers = [
 Documentation = "https://github.com/ooni/backend"
 Issues = "https://github.com/ooni/backend/issues"
 Source = "https://github.com/ooni/backend"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/common"]
 
 [tool.hatch.envs.test]
 dependencies = ["coverage[toml]", "pytest", "pytest-cov", "click", "black"]

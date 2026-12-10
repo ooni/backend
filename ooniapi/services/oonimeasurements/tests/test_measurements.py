@@ -8,14 +8,9 @@ from oonimeasurements.routers.v1.measurements import format_msmt_meta
 import oonimeasurements.routers.v1.measurements as measurements
 from sqlalchemy import sql
 from urllib.parse import urlparse, parse_qs
-from .conftest import THIS_DIR
-from .utils import getj, make_fastpath_row
+from .utils import fake_get_bucket_url, getj, make_fastpath_row
 
 route = "api/v1/measurements"
-
-
-def fake_get_bucket_url(bucket_name):
-    return f"file://{THIS_DIR}/fixtures/"
 
 
 def normalize_probe_asn(probe_asn):
@@ -52,31 +47,31 @@ def test_list_measurements(client):
 @freeze_time("2024-01-30T00:00:00Z")
 def test_list_measurements_verification_status(client, db):
     """List API verification_status must match fastpath.is_verified codes."""
-    ch = Clickhouse.from_url(db)
     response = client.get(route, params={"limit": 50})
     assert response.status_code == 200
 
     results = response.json()["results"]
     assert results
 
-    for result in results:
-        uid = result["measurement_uid"]
-        assert "verification_status" in result
-        row = query_click_one_row(
-            ch,
-            sql.text(
-                "SELECT is_verified FROM fastpath "
-                "WHERE measurement_uid = :uid LIMIT 1"
-            ),
-            {"uid": uid},
-        )
-        assert row, f"no fastpath row for {uid}"
-        is_verified = row["is_verified"]
-        expected = VerificationStatus.from_code(is_verified).value
-        assert result["verification_status"] == expected, (
-            f"{uid}: is_verified={is_verified} expected {expected}, "
-            f"got {result['verification_status']}"
-        )
+    with Clickhouse.from_url(db) as ch:
+        for result in results:
+            uid = result["measurement_uid"]
+            assert "verification_status" in result
+            row = query_click_one_row(
+                ch,
+                sql.text(
+                    "SELECT is_verified FROM fastpath "
+                    "WHERE measurement_uid = :uid LIMIT 1"
+                ),
+                {"uid": uid},
+            )
+            assert row, f"no fastpath row for {uid}"
+            is_verified = row["is_verified"]
+            expected = VerificationStatus.from_code(is_verified).value
+            assert result["verification_status"] == expected, (
+                f"{uid}: is_verified={is_verified} expected {expected}, "
+                f"got {result['verification_status']}"
+            )
 
 @freeze_time("2024-03-01T00:00:00Z")
 def test_list_measurements_with_since_and_until(client):
@@ -192,26 +187,25 @@ def test_list_measurements_with_multiple_values_to_filters_not_in_the_result(cli
 
 
 def test_failure_format(db):
-    ch = Clickhouse.from_url(db)
-
-    msm = (
-        query_click_one_row(
-            ch,
-            "SELECT * FROM fastpath WHERE test_name = 'web_connectivity' LIMIT 1",
-            {},
+    with Clickhouse.from_url(db) as ch:
+        msm = (
+            query_click_one_row(
+                ch,
+                "SELECT * FROM fastpath WHERE test_name = 'web_connectivity' LIMIT 1",
+                {},
+            )
+            or {}
         )
-        or {}
-    )
-    uid = msm["measurement_uid"]
+        uid = msm["measurement_uid"]
 
-    q = """
-    SELECT * FROM fastpath
-        LEFT OUTER JOIN citizenlab ON citizenlab.url = fastpath.input
-        WHERE measurement_uid = :uid
-        LIMIT 1
-    """
-    query_params = dict(uid=uid)
-    row = query_click_one_row(ch, sql.text(q), query_params, query_prio=3) or {}
+        q = """
+        SELECT * FROM fastpath
+            LEFT OUTER JOIN citizenlab ON citizenlab.url = fastpath.input
+            WHERE measurement_uid = :uid
+            LIMIT 1
+        """
+        query_params = dict(uid=uid)
+        row = query_click_one_row(ch, sql.text(q), query_params, query_prio=3) or {}
 
     # Validation shouldn't crash
     format_msmt_meta(row)
@@ -238,6 +232,26 @@ def test_raw_measurement_args_optional(client, monkeypatch, maybe_download_fixtu
 
     resp = client.get("/api/v1/raw_measurement", params={})
     assert resp.status_code == 400, resp.status_code
+
+
+def test_get_measurement_download_optional(client, monkeypatch, maybe_download_fixtures):
+    """
+    /api/v1/measurement/{uid} returns the measurement without download, and
+    as an attachment with download=true
+    """
+    monkeypatch.setattr(measurements, "get_bucket_url", fake_get_bucket_url)
+
+    # Taken from fixtures
+    uid = "20250709075147.833477_US_webconnectivity_8f0e0b49950f2592"
+    rid = "20250709T074913Z_webconnectivity_US_10796_n1_XDgk16bsGyJbx6Jl"
+    resp = client.get(f"/api/v1/measurement/{uid}")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["report_id"] == rid
+    assert "content-disposition" not in resp.headers
+
+    resp = client.get(f"/api/v1/measurement/{uid}", params={"download": "true"})
+    assert resp.status_code == 200, resp.text
+    assert uid in resp.headers["content-disposition"]
 
 
 def test_raw_measurement_returns_json(client, monkeypatch, maybe_download_fixtures):
@@ -502,6 +516,64 @@ def test_measurements_date_range_6_months_limit(client):
     assert resp.status_code == 200, f"Unexpected status code: {resp.status_code}. Response: {resp.json()}"
 
 
+@pytest.fixture
+def torsf_fastpath_rows(db):
+    """Inserts torsf rows, deleted on teardown. Not through insert_fastpath:
+    it deletes by test_name, and the fixtures have torsf measurements too."""
+
+    def row(i, cc, day, anomaly="f", failure="f"):
+        return {
+            "measurement_uid": f"201903{day:02d}120000.00000{i}_{cc}_torsf_torsfstats",
+            "report_id": f"201903{day:02d}T120000Z_torsf_{cc}_64500_n1_torsfstats{i}",
+            "probe_cc": cc,
+            "probe_asn": 64500,
+            "test_name": "torsf",
+            "measurement_start_time": datetime(2019, 3, day, 12, i),
+            "anomaly": anomaly,
+            "confirmed": "f",
+            "msm_failure": failure,
+        }
+
+    rows = [
+        row(0, "IT", 1),
+        row(1, "IT", 1, anomaly="t"),
+        row(2, "IT", 1, failure="t"),
+        row(3, "DE", 2),
+    ]
+    with Clickhouse.from_url(db) as click:
+        click.execute(f"INSERT INTO fastpath ({','.join(rows[0])}) VALUES", rows)
+        yield
+        click.execute(
+            "ALTER TABLE fastpath DELETE WHERE measurement_uid LIKE '%%_torsf_torsfstats' SETTINGS mutations_sync = 1"
+        )
+
+
+def test_torsf_stats_filter_by_probe_cc(client, torsf_fastpath_rows):
+    params = {"probe_cc": "IT", "since": "2019-02-28", "until": "2019-03-03"}
+    assert getj(client, "/api/v1/torsf_stats", params=params) == {
+        "v": 0,
+        "result": [
+            {
+                "anomaly_count": 1,
+                "anomaly_rate": 1 / 3,
+                "confirmed_count": 0,
+                "failure_count": 1,
+                "measurement_count": 3,
+                "measurement_start_day": "2019-03-01",
+                "probe_cc": "IT",
+            }
+        ],
+    }
+
+
+def test_torsf_stats_group_by_probe_cc(client, torsf_fastpath_rows):
+    params = {"since": "2019-02-28", "until": "2019-03-03"}
+    result = getj(client, "/api/v1/torsf_stats", params=params)["result"]
+    assert [(r["measurement_start_day"], r["probe_cc"], r["measurement_count"]) for r in result] == [
+        ("2019-03-01", "IT", 3),
+        ("2019-03-02", "DE", 1),
+    ]
+
 def test_list_measurements_pagination_no_duplicates(client, insert_fastpath):
     """
     Inserting a new measurement between page requests should not cause
@@ -750,3 +822,17 @@ def test_list_measurements_pagination_pins_default_window(client, insert_fastpat
     got += [r["measurement_uid"] for r in j["results"]]
 
     assert set(got) == set(r["measurement_uid"] for r in newest + oldest)
+
+
+def test_get_measurement_observations(client):
+    uid = "20241101233410.169530_DE_webconnectivity_2eb2a331c9ce0630"
+    results = getj(client, f"/api/v1/observations/{uid}")["results"]
+    assert len(results) > 0
+    assert all(row["measurement_uid"] == uid for row in results)
+
+def test_get_measurement_observations_not_found(client):
+    getj(
+        client,
+        "/api/v1/observations/20241101233410.169530_XX_nonexistent",
+        expected_status=404,
+    )
