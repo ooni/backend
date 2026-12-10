@@ -37,6 +37,9 @@ fi
 echo "=== building miniooni (probe-cli ref: ${PROBE_CLI_REF:-master}) ==="
 docker compose build miniooni
 
+echo "=== fetching ClickHouse schema from ooni/devops ==="
+./clickhouse/fetch_schema.sh clickhouse/schema.sql
+
 echo "=== starting stack ==="
 docker compose up -d --wait --wait-timeout 180
 

@@ -66,6 +66,11 @@ re-implements the same path → service mapping found in
 upstream, `nginx/router.conf` needs to be updated to match** - there is no
 automated link between the two repos.
 
+ClickHouse runs production's version as a one-node `oonidata_cluster`, with
+ooni/devops' `scripts/cluster-migration/schema.sql` loaded into the `ooni`
+database. Override the pinned commit and version with `DEVOPS_SCHEMA_REF` and
+`CLICKHOUSE_VERSION`.
+
 ## Running it
 
 ```sh

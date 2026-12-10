@@ -17,7 +17,7 @@
 
 x-service-env: &service-env
   POSTGRESQL_URL: postgresql://oonipg:oonipg@postgres:5432/oonipg
-  CLICKHOUSE_URL: clickhouse://default:default@clickhouse-server:9000
+  CLICKHOUSE_URL: clickhouse://default:default@clickhouse-server:9000/ooni
   JWT_ENCRYPTION_KEY: e2e-test-jwt-secret-do-not-use-in-prod
   PROMETHEUS_METRICS_PASSWORD: e2e-test-metrics-password
   ACCOUNT_ID_HASHING_KEY: e2e-test-account-hashing-key
@@ -42,21 +42,40 @@ services:
       retries: 20
 
   clickhouse-server:
-    # Name matches the host baked into ooniapi/../fastpath/fastpath.conf so
-    # the fastpath container needs no extra config to find it.
-    image: clickhouse/clickhouse-server:latest
+    # production's version and schema (loaded by clickhouse-schema)
+    image: docker.io/clickhouse/clickhouse-server:${CLICKHOUSE_VERSION:-25.3.14.14}
+    hostname: clickhouse-server
     environment:
-      CLICKHOUSE_DB: default
       CLICKHOUSE_USER: default
       CLICKHOUSE_PASSWORD: default
     volumes:
-      - ./clickhouse/initdb:/docker-entrypoint-initdb.d/
+      - ./clickhouse/cluster.xml:/etc/clickhouse-server/config.d/cluster.xml:ro
+    ulimits:
+      nofile: 262144
     healthcheck:
-      test: ["CMD", "clickhouse-client", "--user", "default", "--password", "default", "--query", "SELECT 1"]
-      interval: 5s
+      # healthy once Keeper answers, so ON CLUSTER DDL works
+      test: ["CMD-SHELL", "clickhouse-client --user default --password default -q \"SELECT 1 FROM system.zookeeper WHERE path = '/'\""]
+      interval: 2s
+      retries: 60
+      start_period: 5s
       timeout: 5s
-      retries: 20
-      start_period: 30s
+
+  # ooni/devops' schema.sql, fetched by scripts/run.sh
+  clickhouse-schema:
+    image: docker.io/clickhouse/clickhouse-server:${CLICKHOUSE_VERSION:-25.3.14.14}
+    depends_on:
+      clickhouse-server:
+        condition: service_healthy
+    volumes:
+      - ./clickhouse/schema.sql:/schema.sql:ro
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        c="clickhouse-client --host clickhouse-server --user default --password default"
+        $$c -q "CREATE DATABASE IF NOT EXISTS ooni ON CLUSTER oonidata_cluster"
+        $$c --database ooni --multiquery < /schema.sql
+    restart: "no"
 
   # S3-compatible store backing ooniprobe's anonymous-credentials manifest
   # (/api/v1/manifest, /api/v1/sign_credential). See README.md for what
@@ -136,9 +155,11 @@ services:
     # fastpath has no symlink-out-of-context issue, so a native compose
     # build is fine here (unlike the six services above).
     command: ["python", "/home/fastpath/app/run_fastpath", "--write-to-disk", "--debug"]
+    volumes:
+      - ./fastpath/fastpath.conf:/etc/ooni/fastpath.conf:ro
     depends_on:
-      clickhouse-server:
-        condition: service_healthy
+      clickhouse-schema:
+        condition: service_completed_successfully
 
   ooniauth:
     image: ${OONIAUTH_IMAGE:-ooni-e2e/ooniauth:e2e}
@@ -190,8 +211,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
-      clickhouse-server:
-        condition: service_healthy
+      clickhouse-schema:
+        condition: service_completed_successfully
     environment:
       <<: *service-env
       # valkey_url defaults to "memory" (in-process rate limiting), so no
@@ -212,8 +233,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
-      clickhouse-server:
-        condition: service_healthy
+      clickhouse-schema:
+        condition: service_completed_successfully
       fastpath:
         condition: service_started
       minio-init:
@@ -255,8 +276,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
-      clickhouse-server:
-        condition: service_healthy
+      clickhouse-schema:
+        condition: service_completed_successfully
     environment:
       <<: *service-env
     healthcheck:
