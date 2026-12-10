@@ -1,15 +1,5 @@
 #!/usr/bin/env bash
-#
-# Builds the ooniapi service images used by docker-compose.yml.
-#
-# This deliberately delegates to each service's own `make docker-build`
-# rather than using `docker compose build`: every service's Dockerfile
-# COPYs a `common` directory that is actually a symlink out to
-# ooniapi/common/src/common, and only the tar-based trick in each
-# service's own Makefile (`tar -czh . | docker build ... -`) dereferences
-# that symlink correctly before it reaches the docker daemon. Reimplementing
-# that here would just be duplicating logic that's already
-# maintained in ooniapi/services/*/Makefile.
+# Each service's make docker-build, which dereferences the common/ symlink
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

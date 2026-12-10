@@ -1,19 +1,5 @@
-# docker-compose for an end-to-end test harness that deploys the ooniapi
-# backend services and exercises them with a real, containerized miniooni
-# client (github.com/ooni/probe-cli).
-#
-# IMPORTANT: the six ooniapi python services (ooniauth, oonifindings,
-# oonimeasurements, ooniprobe, oonirun, testlists) are NOT built by this
-# compose file. Their Dockerfiles COPY a symlinked ../../common directory,
-# and each service's own `make docker-build` target works around this with
-# `tar -czh . | docker build -` (dereferencing the symlink before it reaches
-# the docker daemon). Plain `docker compose build` does not do this, so
-# building them here would silently ship a broken `common` symlink.
-#
-# Run `./scripts/build-images.sh` first (it just shells out to each
-# service's own `make docker-build`), then `docker compose up`.
-#
-# See README.md for the full instructions and known limitations.
+# ooniapi services and a miniooni client. scripts/run.sh builds the service
+# images first (make docker-build), as compose can't: common/ is a symlink.
 
 x-service-env: &service-env
   POSTGRESQL_URL: postgresql://oonipg:oonipg@postgres:5432/oonipg
@@ -77,21 +63,8 @@ services:
         $$c --database ooni --multiquery < /schema.sql
     restart: "no"
 
-  # S3-compatible store backing ooniprobe's anonymous-credentials manifest
-  # (/api/v1/manifest, /api/v1/sign_credential). See README.md for what
-  # this actually tests and why a fixed test keypair is safe to use here.
-  #
-  # Image: MinIO deleted both minio/minio and minio/mc from Docker Hub on
-  # 2026-09-11 (the last step in winding down the open-source community
-  # edition in favor of its commercial AIStor product - free image
-  # publishing stopped Oct 2025, the OSS repo was archived Feb 2026). We
-  # use pgsty/minio ("Silo"), a community-maintained fork published by
-  # Pigsty (https://hub.docker.com/r/pgsty/minio) that tracks upstream
-  # MinIO RELEASE.2025-12-03T12-00-00Z and explicitly preserves
-  # MinIO-compatible S3 APIs, env vars, and CLI conventions - so nothing
-  # else here needed to change. It also bundles the client (as `mcli`,
-  # with an `mc` compatibility alias), which is why minio-init below uses
-  # this same image instead of a separate minio/mc one.
+  # S3 for ooniprobe's credential manifest. pgsty/minio: minio/minio is gone
+  # from Docker Hub; this fork also has the mc client, for minio-init.
   minio:
     image: pgsty/minio:latest
     command: ["server", "/data"]
@@ -99,13 +72,7 @@ services:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
 
-  # One-off job: waits for minio, creates the manifest bucket, turns on
-  # versioning, and uploads manifest.json. Versioning matters here, not
-  # just as good S3 hygiene: ooniprobe's GET /api/v1/manifest uses the S3
-  # object's VersionId as the manifest's own "version" field (see
-  # ooniapi/services/ooniprobe/src/ooniprobe/dependencies.py:get_manifest,
-  # which calls list_object_versions and asserts a VersionId is present) -
-  # skip this and that endpoint 500s with "Is versioning activated?".
+  # Versioning on: ooniprobe uses the object's VersionId as the manifest version
   minio-init:
     image: pgsty/minio:latest
     depends_on:
@@ -132,10 +99,7 @@ services:
         JSON
     restart: "no"
 
-  # One-off admin task (12-factor principle XII, see ooniapi/README.md):
-  # applies the single shared alembic history (ooniapi/common/src/common/alembic)
-  # that all Postgres-backed services rely on. Any one service's image can
-  # run it since they all vendor the identical common/alembic tree.
+  # Postgres migrations, shared by every service image
   migrate:
     image: ${OONIPROBE_IMAGE:-ooni-e2e/ooniprobe:e2e}
     pull_policy: never
@@ -152,8 +116,6 @@ services:
     build:
       context: ../../../fastpath
       dockerfile: Dockerfile
-    # fastpath has no symlink-out-of-context issue, so a native compose
-    # build is fine here (unlike the six services above).
     command: ["python", "/home/fastpath/app/run_fastpath", "--write-to-disk", "--debug"]
     volumes:
       - ./fastpath/fastpath.conf:/etc/ooni/fastpath.conf:ro
@@ -170,14 +132,7 @@ services:
     environment:
       <<: *service-env
       AWS_REGION: ""
-      # ooniauth's own /health handler (routers aside) fails with
-      # "bad_aws_credentials" if these two are empty - it only checks
-      # they're *set*, not that they're real (see
-      # ooniapi/services/ooniauth/src/ooniauth/main.py). AWS_REGION alone,
-      # set above, doesn't satisfy that check. We never exercise
-      # ooniauth's actual email-sending path (nothing in this harness's
-      # test scope calls its register/login), so these just need to be
-      # non-empty, not functional.
+      # ooniauth's /health only checks these are set
       AWS_ACCESS_KEY_ID: "e2e-test-unused"
       AWS_SECRET_ACCESS_KEY: "e2e-test-unused"
       EMAIL_SOURCE_ADDRESS: "contact+e2e@ooni.io"
@@ -215,8 +170,7 @@ services:
         condition: service_completed_successfully
     environment:
       <<: *service-env
-      # valkey_url defaults to "memory" (in-process rate limiting), so no
-      # Valkey/Redis container is needed for this harness.
+      # in-process rate limiting, no Valkey needed
       OTHER_COLLECTORS: "[]"
       RATE_LIMITS_WHITELISTED_IPADDRS: "[]"
       RATE_LIMITS_UNMETERED_PAGES: '["/metrics", "/health"]'
@@ -253,16 +207,9 @@ services:
       AWS_REGION: us-east-1
       ANONC_MANIFEST_BUCKET: ooni-anonc-test
       ANONC_MANIFEST_FILE: manifest.json
-      # This secret key and the manifest's public_parameters (see
-      # minio-init above) are a matched pair lifted directly from
-      # ooniapi/services/ooniprobe/tests/conftest.py's `test_creds`
-      # fixture - the same keypair that service's own anoncred test suite
-      # (tests/test_anoncred.py) already exercises, so it's a
-      # known-working pair rather than something generated ad hoc here.
+      # keypair from ooniprobe's tests/conftest.py, matching minio-init's manifest
       ANONC_SECRET_KEY: "AUGQSPO28+QLlf8fKhQjqAD2Ehjn0Q471Yavs7n0qsYJ0nnZ1G/Y2LqvjC3Stq0o9Ka6lB2Xq9EDIEOFhQsjbQQDAAAAAAAAAGk422WHZ5MEPCTMbaj4sDvW27Yvl+pRzDuuTasyEpIDRCEzgL3tIOErnbYtca/68gHUxIfXRCDtcSMEvxVhSAynRFLeT0pXf5fRFwX4gbzNVgvzh0MthADyh7UUPmj6BQ=="
-      # tor-targets/psiphon-config remain unconfigured (they're a separate
-      # S3 setting, CONFIG_BUCKET, from ANONC_MANIFEST_BUCKET above) - see
-      # README.md "Known gaps".
+      # no CONFIG_BUCKET: tor-targets and psiphon-config are untested
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:80/health')"]
       interval: 5s
@@ -302,21 +249,14 @@ services:
       retries: 20
       start_period: 15s
 
-  # Not started by `docker compose up` (see the "client" profile below) -
-  # this is the test client, invoked on demand via:
-  #   docker compose run --rm --profile client miniooni <experiment> \
-  #     --probe-services http://router --yes ...
+  # the client: started by run-checks.sh (profile client)
   miniooni:
     build:
       context: ./miniooni
       args:
         PROBE_CLI_REPO: ${PROBE_CLI_REPO:-https://github.com/ooni/probe-cli.git}
         PROBE_CLI_REF: ${PROBE_CLI_REF:-master}
-        # "source" (the default) builds the userauth staticlib from source
-        # rather than trusting a prebuilt binary blob; "prebuilt" is tested
-        # in CI too (see .github/workflows/test_e2e_miniooni.yml) so a
-        # regression in either path shows up here instead of silently -
-        # see miniooni/Dockerfile for the story on why that matters.
+        # source or prebuilt userauth; CI tests both
         USERAUTH_MODE: ${USERAUTH_MODE:-source}
     profiles: ["client"]
     depends_on:

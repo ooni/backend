@@ -1,39 +1,5 @@
-# Builds a containerized miniooni (github.com/ooni/probe-cli/v3/internal/cmd/miniooni)
-# pinned to a configurable ref, for use as the "real client" in the ooniapi
-# e2e test harness.
-#
-# PROBE_CLI_REPO/PROBE_CLI_REF let CI build against multiple probe-cli
-# versions (see the test matrix in .github/workflows/test_e2e_miniooni.yml),
-# which is the "test against a matrix of client versions" idea from
-# https://github.com/ooni/backend/pull/1145.
-#
-# `make userauth` (probe-cli's own target, see its Makefile and
-# ./internal/cmd/buildtool) fetches the internal/userauth staticlib - a
-# Rust crate (ooniprobe-ffi) that gives miniooni the real anonymous-
-# credentials implementation rather than the pure-Go stub CGO_ENABLED=0
-# would silently fall back to. It can get that staticlib two ways, chosen
-# here via the USERAUTH_MODE build arg:
-#
-#   USERAUTH_MODE=source (the default)
-#     Builds the staticlib from source with USERAUTH_FROM_SOURCE=1. This is
-#     the trusted path - we don't want this harness's notion of "miniooni
-#     works" to depend on trusting a prebuilt binary blob pulled from
-#     GitHub Releases. Needs a Rust toolchain (see the ruststage/
-#     builder-source stages below).
-#
-#   USERAUTH_MODE=prebuilt
-#     Downloads probe-cli's prebuilt userauth staticlib bundle instead (no
-#     Rust toolchain needed). We don't build the default image this way,
-#     but .github/workflows/test_e2e_miniooni.yml runs both modes in its
-#     matrix specifically so a regression in either path - like the stale
-#     userauthSourceSHA256 pin that broke USERAUTH_FROM_SOURCE=1 builds
-#     against probe-cli master as of this writing (fix sent upstream, but
-#     this harness shouldn't have to wait on it merging to catch the next
-#     one of these) - shows up in CI instead of silently.
-#
-# We still don't configure ANONC_MANIFEST_BUCKET/etc in docker-compose.yml
-# (see README's "Known gaps"), so probe-cli's own graceful fallback to
-# uncredentialed submission still applies either way.
+# miniooni at PROBE_CLI_REF, with the userauth staticlib built from source
+# (USERAUTH_MODE=source, the default) or downloaded (prebuilt)
 
 ARG USERAUTH_MODE=source
 
@@ -51,8 +17,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Shallow-clone the requested ref rather than vendoring probe-cli into this
-# repo, so bumping the version tested is a one-line change in CI.
 RUN git clone --depth 1 --branch "${PROBE_CLI_REF}" "${PROBE_CLI_REPO}" . \
     || (git clone "${PROBE_CLI_REPO}" . && git checkout "${PROBE_CLI_REF}")
 

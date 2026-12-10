@@ -1,11 +1,6 @@
 name: e2e / ooniapi + miniooni
 
-# Deploys the ooniapi backend services (docker-compose) and exercises them
-# with a real, containerized miniooni client. See ooniapi/tests/e2e/README.md
-# for what this actually covers and its known gaps.
-#
-# This is the automated "tested with a real client" check requested in
-# https://github.com/ooni/backend/pull/1145.
+# ooniapi services tested with a real miniooni (ooniapi/tests/e2e)
 
 on:
   push:
@@ -39,14 +34,7 @@ jobs:
         # The "matrix of client versions" from the discussion on #1145.
         # Add release tags here as they're cut (e.g. "v3.24.0").
         probe_cli_ref: [master]
-        # Test both ways of getting the userauth (anonymous-credentials)
-        # staticlib: built from source (the trusted path, and what
-        # docker-compose.yml defaults to) and the prebuilt bundle probe-cli
-        # also offers. Running both here means a regression in either path
-        # - like the stale userauthSourceSHA256 pin that broke
-        # USERAUTH_FROM_SOURCE=1 builds against probe-cli master as of this
-        # writing - shows up in CI instead of only breaking whichever one
-        # nobody happened to be using that day. See miniooni/Dockerfile.
+        # both ways of getting userauth, so either breaking shows up
         userauth_mode: [source, prebuilt]
     steps:
       - uses: actions/checkout@v4
@@ -59,9 +47,7 @@ jobs:
         run: ./scripts/run.sh
 
   e2e-dispatch-extra-ref:
-    # Only runs for manual workflow_dispatch invocations that specify an
-    # extra ref to test (e.g. a probe-cli PR branch), so it doesn't add an
-    # unconditional matrix entry to every push/PR run.
+    # only for workflow_dispatch with an extra probe-cli ref
     if: github.event_name == 'workflow_dispatch' && github.event.inputs.probe_cli_ref != ''
     runs-on: ubuntu-latest
     steps:

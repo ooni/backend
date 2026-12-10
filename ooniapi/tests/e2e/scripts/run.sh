@@ -1,14 +1,7 @@
 #!/usr/bin/env bash
-#
-# Full end-to-end run: build images, bring the stack up, wait for it to be
-# healthy, run the assertions, then always tear down. This is what CI calls;
-# it's also the easiest way to run the harness locally.
-#
-# Usage:
-#   ./scripts/run.sh                 # build + up + test + down
-#   SKIP_BUILD=1 ./scripts/run.sh    # reuse images already built
-#   KEEP_UP=1 ./scripts/run.sh       # leave the stack running after the run
-#                                    # (e.g. to poke at it / read logs by hand)
+# Builds the images, starts the stack, runs the checks and tears it down.
+#   SKIP_BUILD=1  reuse built images
+#   KEEP_UP=1     leave the stack running
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
