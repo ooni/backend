@@ -101,6 +101,8 @@ async def test_check_in_geoip_uses_address_appended_by_proxy(client):
     assert c["probe_cc"] == "US"
     assert c["probe_asn"] == "AS2149"
 
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("probe_cc", ["ZZ", "XX", "xx"])
 async def test_check_in_unknown_country_uses_geoip(client, probe_cc):
     # probe-multiplatform (since 6.1.0) sends XX and AS0 and leaves

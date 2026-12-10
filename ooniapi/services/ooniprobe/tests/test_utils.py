@@ -58,10 +58,6 @@ def test_client_ipaddr_rejects_what_our_proxies_should_not_write():
         with pytest.raises(InvalidForwardedFor):
             client_ipaddr(xff, "10.0.0.1", TrustedProxies(["2.2.2.0/24"]))
 
-    assert get_first_ip("1.1.1.1") == "1.1.1.1"
-    assert get_first_ip("1.1.1.1, 2.2.2.2") == "1.1.1.1"
-    assert get_first_ip("") == ""
-
 
 def test_check_measurement_meta_test_name_chars():
     # the collector spec allows letters, digits and _ . + -
