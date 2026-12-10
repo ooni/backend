@@ -74,7 +74,7 @@ def update_geoip_task():
     try_update(settings.geoip_db_dir)
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(lifespan=lifespan, strict_content_type=False)
 
 instrumentor = Instrumentator().instrument(
     app, metric_namespace="ooniapi", metric_subsystem="ooniprobe"
