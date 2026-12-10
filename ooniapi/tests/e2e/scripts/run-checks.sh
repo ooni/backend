@@ -41,6 +41,7 @@ if docker compose --profile client run --rm --no-deps miniooni example \
         --probe-services "${ROUTER_URL_FROM_CONTAINER}" \
         --software-name e2e-harness \
         --no-json \
+        --verbose \
         --yes 2>&1 | tee "${MINIOONI_LOG}"; then
     :
 else
@@ -55,7 +56,8 @@ else
     pass "miniooni submitted a measurement (uid=${measurement_uid})"
 fi
 
-if grep -q "userauth: credential submission failed, falling back to collector" "${MINIOONI_LOG}"; then
+# a failed registration is logged at debug level
+if grep -q -E "userauth: credential submission failed, falling back to collector|credentials unavailable, submitting without credential" "${MINIOONI_LOG}"; then
     fail "miniooni fell back to uncredentialed submission (see ${MINIOONI_LOG} for why) - anonymous-credentials sign-in did not work"
 elif grep -q "userauth: registering for a new anonymous credential" "${MINIOONI_LOG}"; then
     pass "miniooni attempted the anonymous-credentials sign-in path (no fallback logged)"
