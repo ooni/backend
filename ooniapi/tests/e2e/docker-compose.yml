@@ -1,0 +1,284 @@
+# ooniapi services and a miniooni client. scripts/run.sh builds the service
+# images first (make docker-build), as compose can't: common/ is a symlink.
+
+x-service-env: &service-env
+  POSTGRESQL_URL: postgresql://oonipg:oonipg@postgres:5432/oonipg
+  CLICKHOUSE_URL: clickhouse://default:default@clickhouse-server:9000/ooni
+  JWT_ENCRYPTION_KEY: e2e-test-jwt-secret-do-not-use-in-prod
+  PROMETHEUS_METRICS_PASSWORD: e2e-test-metrics-password
+  ACCOUNT_ID_HASHING_KEY: e2e-test-account-hashing-key
+  COLLECTOR_ID: "e2e"
+  BASE_URL: "http://router"
+  LOG_LEVEL: info
+  # Generous rate limits: this is a shared instance hit repeatedly by CI runs.
+  RATE_LIMITS: "100000/minute;2000000/day"
+
+services:
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: oonipg
+      POSTGRES_PASSWORD: oonipg
+      POSTGRES_DB: oonipg
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oonipg"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  clickhouse-server:
+    # production's version and schema (loaded by clickhouse-schema)
+    image: docker.io/clickhouse/clickhouse-server:${CLICKHOUSE_VERSION:-25.3.14.14}
+    hostname: clickhouse-server
+    environment:
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: default
+    volumes:
+      - ./clickhouse/cluster.xml:/etc/clickhouse-server/config.d/cluster.xml:ro
+    ulimits:
+      nofile: 262144
+    healthcheck:
+      # healthy once Keeper answers, so ON CLUSTER DDL works
+      test: ["CMD-SHELL", "clickhouse-client --user default --password default -q \"SELECT 1 FROM system.zookeeper WHERE path = '/'\""]
+      interval: 2s
+      retries: 60
+      start_period: 5s
+      timeout: 5s
+
+  # ooni/devops' schema.sql, fetched by scripts/run.sh
+  clickhouse-schema:
+    image: docker.io/clickhouse/clickhouse-server:${CLICKHOUSE_VERSION:-25.3.14.14}
+    depends_on:
+      clickhouse-server:
+        condition: service_healthy
+    volumes:
+      - ./clickhouse/schema.sql:/schema.sql:ro
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        c="clickhouse-client --host clickhouse-server --user default --password default"
+        $$c -q "CREATE DATABASE IF NOT EXISTS ooni ON CLUSTER oonidata_cluster"
+        $$c --database ooni --multiquery < /schema.sql
+    restart: "no"
+
+  # S3 for ooniprobe's credential manifest. pgsty/minio: minio/minio is gone
+  # from Docker Hub; this fork also has the mc client, for minio-init.
+  minio:
+    image: pgsty/minio:latest
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+
+  # Versioning on: ooniprobe uses the object's VersionId as the manifest version
+  minio-init:
+    image: pgsty/minio:latest
+    depends_on:
+      minio:
+        condition: service_started
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        until mc alias set local http://minio:9000 minioadmin minioadmin; do sleep 1; done
+        mc mb local/ooni-anonc-test || true
+        mc version enable local/ooni-anonc-test
+        cat <<'JSON' | mc pipe local/ooni-anonc-test/manifest.json
+        {
+          "nym_scope": "ooni.org/{probe_cc}/{probe_asn}",
+          "submission_policy": [
+            {
+              "match": {"probe_cc": "*", "probe_asn": "*"},
+              "policy": {"age": [2461110, 2826140], "min_measurement_count": 0}
+            }
+          ],
+          "public_parameters": "AaJpxHsB+x4axWCrFxohF+ML5inYWbPbVQro9YGxb9NVAcgzlHrnd7PLfwWQe69W3ZLcGe4R/CnbFBwhCfdfvvpCAwAAAAAAAAAkAklNBr7fMUrdkeNT360ZsLTGN8A7kKMX6b60tJ5YCBLJ9QJdwnkp12VHPgND2/chraDFw8snqfq0JDZI2tJ04sqKzWi+y57qzh0HG+pkZ3xe7RceyE4isTs7ZRzriwA="
+        }
+        JSON
+    restart: "no"
+
+  # Postgres migrations, shared by every service image
+  migrate:
+    image: ${OONIPROBE_IMAGE:-ooni-e2e/ooniprobe:e2e}
+    pull_policy: never
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      OONI_PG_URL: postgresql://oonipg:oonipg@postgres:5432/oonipg
+    entrypoint: ["alembic"]
+    command: ["upgrade", "head"]
+    restart: "no"
+
+  fastpath:
+    build:
+      context: ../../../fastpath
+      dockerfile: Dockerfile
+    command: ["python", "/home/fastpath/app/run_fastpath", "--write-to-disk", "--debug"]
+    volumes:
+      - ./fastpath/fastpath.conf:/etc/ooni/fastpath.conf:ro
+    depends_on:
+      clickhouse-schema:
+        condition: service_completed_successfully
+
+  ooniauth:
+    image: ${OONIAUTH_IMAGE:-ooni-e2e/ooniauth:e2e}
+    pull_policy: never
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *service-env
+      AWS_REGION: ""
+      # ooniauth's /health only checks these are set
+      AWS_ACCESS_KEY_ID: "e2e-test-unused"
+      AWS_SECRET_ACCESS_KEY: "e2e-test-unused"
+      EMAIL_SOURCE_ADDRESS: "contact+e2e@ooni.io"
+      SESSION_EXPIRY_DAYS: 2
+      LOGIN_EXPIRY_DAYS: 7
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:80/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  oonifindings:
+    image: ${OONIFINDINGS_IMAGE:-ooni-e2e/oonifindings:e2e}
+    pull_policy: never
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *service-env
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:80/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  oonimeasurements:
+    image: ${OONIMEASUREMENTS_IMAGE:-ooni-e2e/oonimeasurements:e2e}
+    pull_policy: never
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      clickhouse-schema:
+        condition: service_completed_successfully
+    environment:
+      <<: *service-env
+      # in-process rate limiting, no Valkey needed
+      OTHER_COLLECTORS: "[]"
+      RATE_LIMITS_WHITELISTED_IPADDRS: "[]"
+      RATE_LIMITS_UNMETERED_PAGES: '["/metrics", "/health"]'
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:80/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  ooniprobe:
+    image: ${OONIPROBE_IMAGE:-ooni-e2e/ooniprobe:e2e}
+    pull_policy: never
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      clickhouse-schema:
+        condition: service_completed_successfully
+      fastpath:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./aws/config:/etc/aws-config:ro
+    environment:
+      <<: *service-env
+      FASTPATH_URLS: '["http://fastpath:8472"]'
+      COLLECTOR_ID: "4"
+      AWS_CONFIG_FILE: /etc/aws-config
+      AWS_ENDPOINT_URL: http://minio:9000
+      AWS_ENDPOINT_URL_S3: http://minio:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_REGION: us-east-1
+      ANONC_MANIFEST_BUCKET: ooni-anonc-test
+      ANONC_MANIFEST_FILE: manifest.json
+      # keypair from ooniprobe's tests/conftest.py, matching minio-init's manifest
+      ANONC_SECRET_KEY: "AUGQSPO28+QLlf8fKhQjqAD2Ehjn0Q471Yavs7n0qsYJ0nnZ1G/Y2LqvjC3Stq0o9Ka6lB2Xq9EDIEOFhQsjbQQDAAAAAAAAAGk422WHZ5MEPCTMbaj4sDvW27Yvl+pRzDuuTasyEpIDRCEzgL3tIOErnbYtca/68gHUxIfXRCDtcSMEvxVhSAynRFLeT0pXf5fRFwX4gbzNVgvzh0MthADyh7UUPmj6BQ=="
+      # no CONFIG_BUCKET: tor-targets and psiphon-config are untested
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:80/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  oonirun:
+    image: ${OONIRUN_IMAGE:-ooni-e2e/oonirun:e2e}
+    pull_policy: never
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      clickhouse-schema:
+        condition: service_completed_successfully
+    environment:
+      <<: *service-env
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:80/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  testlists:
+    image: ${TESTLISTS_IMAGE:-ooni-e2e/testlists:e2e}
+    pull_policy: never
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: *service-env
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:80/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # the client: started by run-checks.sh (profile client)
+  miniooni:
+    build:
+      context: ./miniooni
+      args:
+        PROBE_CLI_REPO: ${PROBE_CLI_REPO:-https://github.com/ooni/probe-cli.git}
+        PROBE_CLI_REF: ${PROBE_CLI_REF:-master}
+        # source or prebuilt userauth; CI tests both
+        USERAUTH_MODE: ${USERAUTH_MODE:-source}
+    profiles: ["client"]
+    depends_on:
+      router:
+        condition: service_started
+
+  router:
+    image: nginx:1.27.1
+    volumes:
+      - ./nginx/router.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "${ROUTER_PORT:-8080}:80"
+    depends_on:
+      ooniauth:
+        condition: service_healthy
+      oonifindings:
+        condition: service_healthy
+      oonimeasurements:
+        condition: service_healthy
+      ooniprobe:
+        condition: service_healthy
+      oonirun:
+        condition: service_healthy
+      testlists:
+        condition: service_healthy

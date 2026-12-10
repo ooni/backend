@@ -1,0 +1,61 @@
+name: e2e / ooniapi + miniooni
+
+# ooniapi services tested with a real miniooni (ooniapi/tests/e2e)
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "ooniapi/**"
+      - "fastpath/**"
+      - ".github/workflows/test_e2e_miniooni.yml"
+  pull_request:
+    paths:
+      - "ooniapi/**"
+      - "fastpath/**"
+      - ".github/workflows/test_e2e_miniooni.yml"
+  workflow_dispatch:
+    inputs:
+      probe_cli_ref:
+        description: "Extra probe-cli ref to test in addition to the default matrix (tag, branch, or commit)"
+        required: false
+        default: ""
+      userauth_mode:
+        description: "userauth build mode for the extra-ref run above (source or prebuilt)"
+        required: false
+        default: "source"
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The "matrix of client versions" from the discussion on #1145.
+        # Add release tags here as they're cut (e.g. "v3.24.0").
+        probe_cli_ref: [master]
+        # both ways of getting userauth, so either breaking shows up
+        userauth_mode: [source, prebuilt]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run e2e harness (probe-cli @ ${{ matrix.probe_cli_ref }}, userauth ${{ matrix.userauth_mode }})
+        working-directory: ooniapi/tests/e2e
+        env:
+          PROBE_CLI_REF: ${{ matrix.probe_cli_ref }}
+          USERAUTH_MODE: ${{ matrix.userauth_mode }}
+        run: ./scripts/run.sh
+
+  e2e-dispatch-extra-ref:
+    # only for workflow_dispatch with an extra probe-cli ref
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.probe_cli_ref != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run e2e harness (probe-cli @ ${{ github.event.inputs.probe_cli_ref }}, userauth ${{ github.event.inputs.userauth_mode }})
+        working-directory: ooniapi/tests/e2e
+        env:
+          PROBE_CLI_REF: ${{ github.event.inputs.probe_cli_ref }}
+          USERAUTH_MODE: ${{ github.event.inputs.userauth_mode }}
+        run: ./scripts/run.sh
