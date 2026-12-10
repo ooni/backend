@@ -3,7 +3,7 @@
 
 ARG USERAUTH_MODE=source
 
-FROM golang:1.26-bookworm AS base
+FROM golang:1.27-bookworm AS base
 # the Go version PROBE_CLI_REF's go.mod asks for
 ENV GOTOOLCHAIN=auto
 
