@@ -960,13 +960,14 @@ def score_vanilla_tor(msm: dict) -> dict:
 
 def is_confirmed(probe_cc: str, fp: Fingerprint) -> bool:
     """Checks if a matching fingerprint represents confiremed blocking"""
+
+    # Never confirm false positives
+    if fp['scope'] == 'fp':
+        return False
+
+    # We only confirm a blocking when it matches the probe's cc.
     if probe_cc != "ZZ" and probe_cc in fp["expected_countries"]:
         # The fingerprint matches a specific country
-        return True
-
-    if fp["scope"] in ("isp", "nat"):
-        # Any fingerprint with such scopes matches even if
-        # expected_countries is empty or contains unrelated CCs
         return True
 
     return False
