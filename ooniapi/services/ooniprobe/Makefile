@@ -40,6 +40,22 @@ docker-push:
 docker-smoketest:
 	./scripts/docker-smoketest.sh ${IMAGE_NAME}:${BUILD_LABEL}
 
+docker-build-legacy:
+	tar -czh . | docker build \
+		--build-arg BUILD_LABEL=${BUILD_LABEL} \
+		--build-arg OONIAUTH_EXTRA=anonc-legacy \
+		-t ${IMAGE_NAME}:${BUILD_LABEL}-legacy \
+		-
+
+docker-smoketest-legacy:
+	./scripts/docker-smoketest.sh ${IMAGE_NAME}:${BUILD_LABEL}-legacy
+
+docker-push-legacy:
+	docker push ${IMAGE_NAME}:${BUILD_LABEL}-legacy
+
+imagedefinitions-legacy.json:
+	echo '[{"name":"${ECS_CONTAINER_NAME}-legacy","imageUri":"${IMAGE_NAME}:${BUILD_LABEL}-legacy"}]' > imagedefinitions-legacy.json
+
 imagedefinitions.json:
 	echo '[{"name":"${ECS_CONTAINER_NAME}","imageUri":"${IMAGE_NAME}:${BUILD_LABEL}"}]' > imagedefinitions.json
 

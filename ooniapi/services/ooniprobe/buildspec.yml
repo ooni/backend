@@ -26,6 +26,13 @@ phases:
       - make docker-push
       - make imagedefinitions.json
       - cat imagedefinitions.json | tee ${CODEBUILD_SRC_DIR}/imagedefinitions.json
+      - make docker-build-legacy
+      - make docker-smoketest-legacy
+      - make docker-push-legacy
+      - make imagedefinitions-legacy.json
+      - cat imagedefinitions-legacy.json | tee ${CODEBUILD_SRC_DIR}/imagedefinitions-legacy.json
 
 artifacts:
-  files: imagedefinitions.json
+  files:
+    - imagedefinitions.json
+    - imagedefinitions-legacy.json
