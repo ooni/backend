@@ -456,6 +456,7 @@ def _get_final_analysis(db: ClickhouseClient, measurement_uid: str) -> Optional[
     # Only pick the columns we need
     query = f"""SELECT {", ".join(cols)} FROM analysis_web_measurement
         WHERE measurement_uid = :uid
+        ORDER BY greatest(dns_blocked, tcp_blocked, tls_blocked) DESC, domain
         LIMIT 1
     """
     analysis = query_click_one_row(db, sql.text(query), dict(uid=measurement_uid))
@@ -519,9 +520,9 @@ def _get_measurement_outcome(
     # assumed to be right when available
     outcome = fastpath_outcome
     if final is not None and not fastpath.confirmed:
-        layers = (final.dns, final.tcp, final.tls)
-        down = max(layer.down for layer in layers)
-        ok = max(layer.ok for layer in layers)
+        layers = [ly for ly in (final.dns, final.tcp, final.tls) if ly.blocked + ly.down + ly.ok > 0]
+        down = max((layer.down for layer in layers), default=0)
+        ok = max((layer.ok for layer in layers), default=0)
         if final.blocking_type:
             # any blocked layer makes it an anomaly, even if others are ok
             outcome = MsmtOutcome.ANOMALY
