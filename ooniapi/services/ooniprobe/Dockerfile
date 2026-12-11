@@ -22,8 +22,9 @@ FROM python:3.11-bookworm AS runner
 WORKDIR /app
 
 COPY --from=builder /build/README.md /app/
+ARG OONIAUTH_EXTRA=anonc
 COPY --from=builder /build/dist/*.whl /app/
-RUN pip install /app/*whl && rm /app/*whl
+RUN pip install "$(ls /app/*.whl)[$OONIAUTH_EXTRA]" && rm /app/*whl
 
 COPY --from=builder /build/src/ooniprobe/common/alembic/ /app/alembic/
 COPY --from=builder /build/src/ooniprobe/common/alembic.ini /app/

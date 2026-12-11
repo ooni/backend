@@ -29,7 +29,6 @@ dependencies = [
   "boto3 ~= 1.39.3",
   "boto3-stubs[s3] ~= 1.39.3",
   "mypy-boto3-s3 ~= 1.39.5",
-  "ooniauth-py==0.3.3"
 ]
 
 readme = "README.md"
@@ -49,6 +48,11 @@ classifiers = [
   "Programming Language :: Python :: Implementation :: PyPy",
 ]
 
+# one per image: ooniprobe-legacy serves anonymous credentials protocol 0.1.0
+[project.optional-dependencies]
+anonc = ["ooniauth-py==0.3.3"]
+anonc-legacy = ["ooniauth-py==0.3.3"]
+
 [project.urls]
 Documentation = "https://github.com/ooni/backend"
 Issues = "https://github.com/ooni/backend/issues"
@@ -65,6 +69,7 @@ packages = ["src/ooniprobe"]
 artifacts = ["BUILD_LABEL"]
 
 [tool.hatch.envs.default]
+features = ["anonc"]
 dependencies = [
   "pytest ~= 9.0.2",
   "pytest-cov",
