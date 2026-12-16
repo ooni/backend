@@ -18,7 +18,14 @@ from ooniprobe.routers.v1.probe_services import (
     get_ranges_from_policy,
 )
 from .conftest import BAD_FASTPATH_URL, FailingS3ClientMock, S3ClientMock
-from .utils import get_msmt_hash, getj, make_submit_request, postj, setup_user
+from .utils import (
+    PROTOCOL_VERSION_HEADER,
+    get_msmt_hash,
+    getj,
+    make_submit_request,
+    postj,
+    setup_user,
+)
 
 @pytest.mark.asyncio
 async def test_manifest_basic(client, db):
@@ -39,7 +46,8 @@ async def test_registration_basic(client):
         {
             "credential_sign_request" : sign_req,
             "manifest_version" : manifest['meta']['version']
-        }
+        },
+        headers=PROTOCOL_VERSION_HEADER,
     )
     # should be able to verify this credential
     user_state.handle_registration_response(resp['credential_sign_response']) # should not crash
@@ -67,7 +75,7 @@ async def test_registration_errors(client):
     resp = client.post("/api/v1/sign_credential", json={
         "credential_sign_request" : user.make_registration_request(),
         "manifest_version" : manifest['meta']['version']
-    })
+    }, headers=PROTOCOL_VERSION_HEADER)
 
     assert resp.status_code == status.HTTP_403_FORBIDDEN, resp.content
     j = resp.json()
@@ -82,11 +90,33 @@ async def test_registration_errors(client):
     resp = client.post("/api/v1/sign_credential", json={
         "credential_sign_request" : sign_req,
         "manifest_version" : manifest['meta']['version']
-    })
+    }, headers=PROTOCOL_VERSION_HEADER)
 
     assert resp.status_code == status.HTTP_400_BAD_REQUEST, resp.content
     j = resp.json()
     assert j['detail']['error'] == 'deserialization_failed', j
+
+@pytest.mark.asyncio
+async def test_registration_protocol_version(client):
+    manifest = getj(client, "/api/v1/manifest")
+    user = UserState(manifest['manifest']['public_parameters'])
+    body = {
+        "credential_sign_request" : user.make_registration_request(),
+        "manifest_version" : manifest['meta']['version']
+    }
+
+    # No header defaults to 0.1.0, older than the minimum
+    resp = client.post("/api/v1/sign_credential", json=body)
+    assert resp.status_code == status.HTTP_400_BAD_REQUEST, resp.content
+    assert resp.json()['detail']['error'] == "protocol_version_too_old"
+
+    resp = client.post("/api/v1/sign_credential", json=body, headers={"X-Protocol-Version": "0.0.1"})
+    assert resp.status_code == status.HTTP_400_BAD_REQUEST, resp.content
+    assert resp.json()['detail']['error'] == "protocol_version_too_old"
+
+    resp = client.post("/api/v1/sign_credential", json=body, headers={"X-Protocol-Version": "abc"})
+    assert resp.status_code == status.HTTP_400_BAD_REQUEST, resp.content
+    assert resp.json()['detail']['error'] == "invalid_protocol_version"
 
 @pytest.mark.asyncio
 async def test_submission_basic(client):
