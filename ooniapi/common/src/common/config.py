@@ -83,7 +83,7 @@ class Settings(BaseSettings):
         "Minimum `ooniauth-core` version supported by the backend. If a measurement is signed with "
         "a version older than this, an error will be returned to the probe. "
         "Expected format: x.y.z",
-        default="0.1.0"
+        default="0.2.0"
     )
 
     # ooniprobe client configuration
