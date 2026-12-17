@@ -20,12 +20,21 @@ phases:
   build:
     commands:
       - export GIT_FULL_SHA=${CODEBUILD_RESOLVED_SOURCE_VERSION}
+      # Computed once and passed to every make target, so the image tag and
+      # the deployed tag can't differ if the build crosses midnight.
+      - export BUILD_LABEL=$(date -u +%Y%m%d)-$(echo $GIT_FULL_SHA | cut -c1-8)
       - cd $OONI_CODE_PATH
-      - make docker-build
-      - make docker-smoketest
-      - make docker-push
-      - make imagedefinitions.json
+      - make docker-build docker-smoketest docker-push imagedefinitions.json BUILD_LABEL=$BUILD_LABEL
+      # imagedefinitions.json feeds the ECS deploy stage. Remove it, and the
+      # artifacts section, once ECS is gone.
       - cat imagedefinitions.json | tee ${CODEBUILD_SRC_DIR}/imagedefinitions.json
+      # Deploy over SSH to the docker compose hosts in $DEPLOY_HOSTS
+      # (backend-hel, backend-fsn). DEPLOY_HOSTS is set on the CodeBuild
+      # project; without it this is a no-op.
+      - |
+        if [ -n "${DEPLOY_HOSTS:-}" ]; then
+          bash ${CODEBUILD_SRC_DIR}/ooniapi/deploy/ssh-deploy.sh "$(basename $OONI_CODE_PATH)" "$BUILD_LABEL"
+        fi
 
 artifacts:
   files: imagedefinitions.json

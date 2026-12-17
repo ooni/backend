@@ -1,0 +1,175 @@
+# OONI API services: docker compose deployment (replaces ECS + ALB)
+#
+# Runs the same way on each backend host (backend-hel, backend-fsn). Caddy
+# terminates TLS and does the path routing the ALB listener rules used to do.
+# deploy.sh (run by CodePipeline over SSH) updates one service at a time: it
+# sets the image tag in .env, recreates the containers and waits for /health.
+#
+# Image tags and replica counts come from .env (see .env.example).
+# Secrets come from env/*.env (see env/*.env.example).
+#
+# See README.md for the full setup and deployment instructions.
+
+name: ooniapi
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+x-ooniapi-service: &ooniapi-service
+  restart: unless-stopped
+  logging: *logging
+  networks: [ooniapi]
+  stop_grace_period: 30s
+  # Same check the ALB target groups used. The images are python:3.11-bookworm
+  # based, so python is always present.
+  depends_on: [valkey]
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - "import urllib.request; urllib.request.urlopen('http://127.0.0.1/health', timeout=5)"
+    interval: 15s
+    timeout: 6s
+    retries: 3
+    start_period: 60s
+
+services:
+  # Caddy with the HTTP cache module, built locally from caddy.Dockerfile.
+  caddy:
+    build:
+      context: .
+      dockerfile: caddy.Dockerfile
+      args:
+        CADDY_TAG: ${CADDY_TAG:-2.11}
+    image: ooniapi-caddy:${CADDY_TAG:-2.11}
+    pull_policy: build
+    restart: unless-stopped
+    logging: *logging
+    networks: [ooniapi]
+    # Caddy can't start while valkey is unreachable (the cache storage
+    # connects on startup).
+    depends_on:
+      valkey:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"
+    # The host's nginx, which still serves the legacy API (LOCAL_NGINX_URL).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # AWS credentials for the Route 53 DNS-01 challenge.
+    env_file: [env/caddy.env]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+      API_HOSTS: ${API_HOSTS:?set API_HOSTS in .env}
+      DIRECT_DOMAIN_SUFFIX: ${DIRECT_DOMAIN_SUFFIX:?set DIRECT_DOMAIN_SUFFIX in .env}
+      TH_HOSTS: ${TH_HOSTS:?set TH_HOSTS in .env}
+      TH_UPSTREAMS: ${TH_UPSTREAMS:?set TH_UPSTREAMS in .env}
+      LEGACY_BACKEND_URL: ${LEGACY_BACKEND_URL:?set LEGACY_BACKEND_URL in .env}
+      LEGACY_HOSTS: ${LEGACY_HOSTS:?set LEGACY_HOSTS in .env}
+      LOCAL_NGINX_URL: ${LOCAL_NGINX_URL:?set LOCAL_NGINX_URL in .env}
+
+  ooniauth:
+    <<: *ooniapi-service
+    image: ooni/api-ooniauth:${OONIAUTH_TAG:-latest}
+    env_file: [env/common.env, env/ooniauth.env]
+    deploy:
+      replicas: ${OONIAUTH_REPLICAS:-1}
+
+  oonifindings:
+    <<: *ooniapi-service
+    image: ooni/api-oonifindings:${OONIFINDINGS_TAG:-latest}
+    env_file: [env/common.env, env/oonifindings.env]
+    deploy:
+      replicas: ${OONIFINDINGS_REPLICAS:-1}
+
+  oonimeasurements:
+    <<: *ooniapi-service
+    image: ooni/api-oonimeasurements:${OONIMEASUREMENTS_TAG:-latest}
+    env_file: [env/common.env, env/oonimeasurements.env]
+    mem_limit: 3g
+    deploy:
+      replicas: ${OONIMEASUREMENTS_REPLICAS:-2}
+
+  ooniprobe:
+    <<: *ooniapi-service
+    image: ooni/api-ooniprobe:${OONIPROBE_TAG:-latest}
+    env_file: [env/common.env, env/ooniprobe.env]
+    deploy:
+      replicas: ${OONIPROBE_REPLICAS:-2}
+
+  # Pinned older ooniprobe build. It serves the anonymous credentials endpoints
+  # to probes that send no X-Protocol-Version header or send 0.1.0 (see the
+  # Caddyfile). Only deployed by hand, never by CI.
+  ooniprobe-legacy:
+    <<: *ooniapi-service
+    image: ooni/api-ooniprobe:${OONIPROBE_LEGACY_TAG:?set OONIPROBE_LEGACY_TAG in .env}
+    env_file: [env/common.env, env/ooniprobe.env]
+    deploy:
+      replicas: ${OONIPROBE_LEGACY_REPLICAS:-1}
+
+  oonirun:
+    <<: *ooniapi-service
+    image: ooni/api-oonirun:${OONIRUN_TAG:-latest}
+    env_file: [env/common.env, env/oonirun.env]
+    deploy:
+      replicas: ${OONIRUN_REPLICAS:-1}
+
+  # Keeps a git checkout of the test-lists repo in WORKING_DIR, so it must run
+  # as a single replica.
+  testlists:
+    <<: *ooniapi-service
+    image: ooni/api-testlists:${TESTLISTS_TAG:-latest}
+    env_file: [env/common.env, env/testlists.env]
+    volumes:
+      - testlists_data:/var/lib/ooniapi/testlists
+    deploy:
+      replicas: 1
+
+  # Rate limiter counters for the services (database 0, VALKEY_URL in
+  # env/common.env) and Caddy's HTTP cache (database 1). The same engine as
+  # the ElastiCache cache the services used on AWS. Nothing in it needs to
+  # survive a restart, so it isn't persisted, and it evicts the least
+  # recently used keys when it reaches VALKEY_MAXMEMORY. Not published: only
+  # reachable from the ooniapi network.
+  valkey:
+    image: valkey/valkey:${VALKEY_TAG:-8}
+    restart: unless-stopped
+    logging: *logging
+    networks: [ooniapi]
+    command:
+      - valkey-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - ${VALKEY_MAXMEMORY:-1gb}
+      - --maxmemory-policy
+      - allkeys-lru
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+
+networks:
+  ooniapi:
+    # Fixed interface name, so the host firewall can let containers reach
+    # the host's nginx (see README).
+    driver_opts:
+      com.docker.network.bridge.name: br-ooniapi
+
+volumes:
+  caddy_data:
+  caddy_config:
+  testlists_data:

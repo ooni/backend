@@ -1,0 +1,69 @@
+# Local test stack: replaces every API service and the legacy backend with
+# local/stub.py. Enabled by COMPOSE_FILE in local/local.env.
+# See README, "Testing locally".
+
+x-stub: &stub
+  command: ["python", "/stub.py"]
+  volumes: ["./local/stub.py:/stub.py:ro"]
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1/health', timeout=5)"]
+    interval: 2s
+    start_period: 2s
+
+services:
+  ooniauth:
+    <<: *stub
+    image: python:${OONIAUTH_TAG}
+    environment: {STUB_NAME: ooniauth, STUB_TAG: "${OONIAUTH_TAG}", STUB_FAIL_TAG: "${STUB_FAIL_TAG:-}"}
+  oonifindings:
+    <<: *stub
+    image: python:${OONIFINDINGS_TAG}
+    environment: {STUB_NAME: oonifindings, STUB_TAG: "${OONIFINDINGS_TAG}", STUB_FAIL_TAG: "${STUB_FAIL_TAG:-}"}
+  oonimeasurements:
+    <<: *stub
+    image: python:${OONIMEASUREMENTS_TAG}
+    environment: {STUB_NAME: oonimeasurements, STUB_TAG: "${OONIMEASUREMENTS_TAG}", STUB_FAIL_TAG: "${STUB_FAIL_TAG:-}"}
+  ooniprobe:
+    <<: *stub
+    image: python:${OONIPROBE_TAG}
+    environment: {STUB_NAME: ooniprobe, STUB_TAG: "${OONIPROBE_TAG}", STUB_FAIL_TAG: "${STUB_FAIL_TAG:-}"}
+  ooniprobe-legacy:
+    <<: *stub
+    image: python:${OONIPROBE_LEGACY_TAG}
+    environment: {STUB_NAME: ooniprobe-legacy, STUB_TAG: "${OONIPROBE_LEGACY_TAG}", STUB_FAIL_TAG: "${STUB_FAIL_TAG:-}"}
+  oonirun:
+    <<: *stub
+    image: python:${OONIRUN_TAG}
+    environment: {STUB_NAME: oonirun, STUB_TAG: "${OONIRUN_TAG}", STUB_FAIL_TAG: "${STUB_FAIL_TAG:-}"}
+  testlists:
+    <<: *stub
+    image: python:${TESTLISTS_TAG}
+    environment: {STUB_NAME: testlists, STUB_TAG: "${TESTLISTS_TAG}", STUB_FAIL_TAG: "${STUB_FAIL_TAG:-}"}
+    volumes: ["./local/stub.py:/stub.py:ro", "testlists_data:/var/lib/ooniapi/testlists"]
+
+  # Stands in for the host's nginx / the legacy API.
+  legacy:
+    <<: *stub
+    image: python:3.12-alpine
+    restart: unless-stopped
+    networks: [ooniapi]
+    environment: {STUB_NAME: legacy}
+
+  # A stand-in backend host for testing ssh-deploy.sh: sshd with the same
+  # ooniapi-deploy user, forced command and sudo rule as the real hosts,
+  # driving this machine's docker. Only started with `--profile ssh`.
+  deployhost:
+    profiles: [ssh]
+    build:
+      context: ./local
+      dockerfile: deployhost.Dockerfile
+    networks: [ooniapi]
+    ports: ["127.0.0.1:2222:22"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Same path as on this machine, so the bind mounts docker compose
+      # passes to the docker daemon resolve.
+      - .:${PWD}
+      - ./local/.ssh/id_ed25519.pub:/etc/ooniapi-deploy.pub:ro
+    environment:
+      DEPLOY_DIR: ${PWD}

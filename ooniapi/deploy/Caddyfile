@@ -1,0 +1,201 @@
+# OONI API frontend, one per backend host (backend-hel, backend-fsn).
+# Replaces the ooniapi ALB listener rules
+# (ooni/devops: tf/modules/ooniapi_frontend/main.tf), the nginx reverseproxy
+# service (ooniapi/services/reverseproxy) and the host's own nginx on :443.
+#
+# Hostnames and upstreams come from environment variables set in .env and
+# passed through docker-compose.yml.
+#
+# Validate after editing:
+#   docker compose exec caddy caddy validate --config /etc/caddy/Caddyfile
+# Apply without downtime:
+#   docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile
+{
+	email {$ACME_EMAIL}
+
+	# Both hosts serve the same names behind round-robin DNS, so an HTTP-01
+	# or TLS-ALPN challenge can land on the other host. DNS-01 through
+	# Route 53 works from either host. Credentials come from env/caddy.env.
+	# Names Caddy can't get a public certificate for (*.localhost, used for
+	# local testing) get one from Caddy's internal CA instead.
+	acme_dns route53
+
+	# If Caddy ever sits behind another proxy or CDN, list its address ranges
+	# here. Otherwise Caddy discards the X-Forwarded-For it receives and the
+	# services rate limit the proxy instead of the client.
+	# servers {
+	# 	trusted_proxies static 10.0.0.0/8
+	# }
+
+	# HTTP cache (cache-handler module, see caddy.Dockerfile). Only enabled
+	# where a route has the `cache` directive (oonimeasurements, anonymous
+	# requests). It follows the services' Cache-Control headers (RFC 9111):
+	# only GET/HEAD, and no-cache/no-store/private responses aren't reused.
+	# Add `Cache-Control: no-cache` to a request to bypass it.
+	cache {
+		# A response without Cache-Control would otherwise be treated as
+		# public and cached. Some endpoints rely on not being cached
+		# (e.g. the okhttp workaround in /api/v1/measurements).
+		default_cache_control no-store
+		# The module answers 504 for upstream requests slower than this. The
+		# default is 10s, too short for some ClickHouse queries; 60s is what
+		# the ALB allowed.
+		timeout {
+			backend 60s
+		}
+		max_cacheable_body_bytes 1048576
+		# Stored in the valkey container, database 1. The services' rate
+		# limiter uses database 0 of the same valkey. Memory is bounded by
+		# valkey's maxmemory (VALKEY_MAXMEMORY in .env), which evicts the
+		# least recently used keys. The entries survive Caddy restarts.
+		redis {
+			configuration {
+				InitAddress valkey:6379
+				SelectDB 1
+				# Fail fast if valkey is down: requests then go straight
+				# to the service. With the client defaults they hang
+				# until the client gives up (over 60s in testing).
+				DisableRetry true
+				ConnWriteTimeout 500ms
+				Dialer {
+					Timeout 500ms
+				}
+			}
+		}
+	}
+}
+
+(service) {
+	reverse_proxy {
+		dynamic a {args[0]} 80 {
+			refresh 1s
+		}
+		lb_try_duration 30s
+	}
+}
+
+# Main API hostnames (api.ooni.io, api.ooni.org, ams-pg.ooni.org, ...)
+{$API_HOSTS} {
+	encode zstd gzip
+	log
+
+	# -- ooniauth ------------------------------------------------------------
+	@ooniauth path /api/v2/ooniauth/* /api/v1/user_register /api/v1/user_login /api/v1/user_refresh_token /api/_/account_metadata
+	handle @ooniauth {
+		import service ooniauth
+	}
+
+	# -- oonirun -------------------------------------------------------------
+	@oonirun path /api/v2/oonirun/*
+	handle @oonirun {
+		import service oonirun
+	}
+
+	# -- ooniprobe -----------------------------------------------------------
+	@ooniprobe path /api/v2/ooniprobe/* /api/v1/login /api/v1/register /api/v1/update/* /api/v1/check-in* /api/v1/test-helpers* /api/v1/test-list/urls /report* /api/_/show_countries_prioritization /api/_/debug_prioritization /bouncer/net-tests* /api/v1/geolookup* /api/v1/collectors* /api/v1/test-list/tor-targets /api/v1/test-list/psiphon-config
+	handle @ooniprobe {
+		import service ooniprobe
+	}
+
+	# Anonymous credentials endpoints are split by protocol version, in this
+	# order (same as ALB rules 122, 124, 126):
+	#   X-Protocol-Version: 0.1.0  -> ooniprobe-legacy
+	#   X-Protocol-Version: <any>  -> ooniprobe
+	#   no X-Protocol-Version      -> ooniprobe-legacy
+	@probe_anonc_v010 {
+		path /api/v1/manifest* /api/v1/submit_measurement* /api/v1/sign_credential*
+		header X-Protocol-Version 0.1.0
+	}
+	handle @probe_anonc_v010 {
+		import service ooniprobe-legacy
+	}
+
+	@probe_anonc_versioned {
+		path /api/v1/manifest* /api/v1/submit_measurement* /api/v1/sign_credential*
+		header X-Protocol-Version *
+	}
+	handle @probe_anonc_versioned {
+		import service ooniprobe
+	}
+
+	@probe_anonc_unversioned path /api/v1/manifest* /api/v1/submit_measurement* /api/v1/sign_credential*
+	handle @probe_anonc_unversioned {
+		import service ooniprobe-legacy
+	}
+
+	# -- oonifindings --------------------------------------------------------
+	@oonifindings path /api/v1/incidents/*
+	handle @oonifindings {
+		import service oonifindings
+	}
+
+	# -- oonimeasurements ----------------------------------------------------
+	@oonimeasurements path /api/v1/measurements /api/v1/measurements/* /api/v1/raw_measurement /api/v1/measurement_meta /api/v1/torsf_stats /api/v1/aggregation /api/v1/aggregation/* /api/v1/observations /api/v1/observations/* /api/v1/analysis /api/v1/detector/changepoints
+	handle @oonimeasurements {
+		# Requests with an API token always reach the service, so token usage
+		# and quotas are counted exactly.
+		@anonymous not header Authorization *
+		cache @anonymous
+		import service oonimeasurements
+	}
+
+	# -- testlists -----------------------------------------------------------
+	@testlists path /api/_/url-submission/test-list/* /api/_/url-priorities/list /api/_/url-priorities/update /api/v1/url-submission/submit /api/v1/url-submission/update-url
+	handle @testlists {
+		import service testlists
+	}
+
+	# -- everything else: legacy monolith ------------------------------------
+	# Same as the ALB default action -> nginx reverseproxy -> TARGET_URL.
+	# LEGACY_BACKEND_URL is this host's nginx on backend-fsn, and
+	# https://backend-fsn.ooni.org on backend-hel.
+	handle {
+		route {
+			@bad_method not method GET POST HEAD OPTIONS PUT DELETE
+			respond @bad_method 405
+			reverse_proxy {$LEGACY_BACKEND_URL}
+		}
+	}
+}
+
+# Per-service direct hostnames (ooniprobe.prod.ooni.io, ...), used for
+# debugging and Prometheus scraping. Each sends the whole host to one service.
+ooniauth.{$DIRECT_DOMAIN_SUFFIX} {
+	import service ooniauth
+}
+
+oonirun.{$DIRECT_DOMAIN_SUFFIX} {
+	import service oonirun
+}
+
+ooniprobe.{$DIRECT_DOMAIN_SUFFIX} {
+	import service ooniprobe
+}
+
+oonifindings.{$DIRECT_DOMAIN_SUFFIX} {
+	import service oonifindings
+}
+
+oonimeasurements.{$DIRECT_DOMAIN_SUFFIX} {
+	import service oonimeasurements
+}
+
+# Web connectivity test helpers (*.th.ooni.org). Was handled by the nginx
+# reverseproxy. TLS to the helpers is not verified, same as nginx did.
+{$TH_HOSTS} {
+	reverse_proxy {$TH_UPSTREAMS} {
+		lb_policy round_robin
+		lb_try_duration 5s
+		fail_duration 10s
+		transport http {
+			tls_insecure_skip_verify
+		}
+	}
+}
+
+# Hostnames that stay entirely on this host's nginx (the legacy API on its
+# own hostname, deb.ooni.org, ...). nginx no longer listens on 80/443; Caddy
+# terminates TLS and forwards to it. See "Coexisting with nginx" in README.md.
+{$LEGACY_HOSTS} {
+	reverse_proxy {$LOCAL_NGINX_URL}
+}
