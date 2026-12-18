@@ -1022,6 +1022,27 @@ def test_x_user_agent_header_parsing(client_with_user_role, client):
     assert r.status_code == 422, r.json()
 
 
+def test_x_oo_user_agent_header_parsing(client_with_user_role, client):
+    z = deepcopy(SAMPLE_OONIRUN)
+    z["name"] = "Testing X-OO-User-Agent header parsing"
+
+    j = postj(client_with_user_role, "/api/v2/oonirun/links", json=z)
+    url = f"/api/v2/oonirun/links/{j['oonirun_link_id']}/engine-descriptor/latest"
+
+    old = "ooniprobe,3.8.2,android,ooniprobe-engine,3.17.2,ooniprobe-engine_3.17.2"
+    base = old + ",ooni-passport,0.1.8"
+    for header in ["X-OO-User-Agent", "UserAgent"]:
+        for ua in [old, base, base + ",protocol-version,1.2.3"]:
+            postj(client, url, json=SAMPLE_META, headers={header: ua})
+
+        for ua in [
+            old + ",ooni-passport",
+            base + ",protocol-version",
+            base + ",other-key,1.2.3",
+        ]:
+            postj(client, url, json=SAMPLE_META, headers={header: ua}, expected_code=422)
+
+
 def test_network_type_validation(client_with_user_role, client):
     z = deepcopy(SAMPLE_OONIRUN)
     z["name"] = "Testing dynamic test lists calculation"
