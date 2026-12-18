@@ -4,6 +4,7 @@ from datetime import datetime
 import httpx
 import ooniauth_py
 from fastapi.testclient import TestClient
+from ooniprobe.common.dependencies import get_settings
 from ooniprobe.main import app, lifespan
 from ooniprobe.dependencies import (
     Manifest,
@@ -42,6 +43,21 @@ async def test_health_good(client, monkeypatch):
     j = r.json()
     assert j["status"] == "ok", j
     assert len(j["errors"]) == 0, j
+
+
+@pytest.mark.asyncio
+async def test_health_clickhouse_down(client, test_settings, monkeypatch):
+    """Probes are still served without ClickHouse: /health reports it without failing,
+    so the load balancer keeps the service"""
+    monkeypatch.setattr(m, "get_manifest", fake_get_manifest)
+    # Nothing listens there: connections are refused, as when ClickHouse is stopped
+    down = test_settings().model_copy(update={"clickhouse_url": "clickhouse://localhost:1/default"})
+    app.dependency_overrides[get_settings] = lambda: down
+    r = client.get("health")
+    j = r.json()
+    assert r.status_code == 200, j
+    assert j["status"] == "degraded", j
+    assert j["errors"] == ["clickhouse_error"], j
 
 
 def test_health_bad(client_with_bad_settings):
