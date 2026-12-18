@@ -124,13 +124,15 @@ async def health(
     clickhouse: ClickhouseDep,
 ):
     errors = []
+    # Probes are served without ClickHouse (check-in falls back, submissions go to
+    # fastpath), so its errors are reported without failing the load balancer's check
+    degraded = []
     try:
         # Only checks that ClickHouse answers: the load balancer calls this
         # hundreds of thousands of times a week
-        query = "SELECT 1"
-        query_click(db=clickhouse, query=query, query_params={})
+        await run_in_threadpool(query_click, clickhouse, "SELECT 1", {})
     except Exception as e:
-        errors.append("clickhouse_error")
+        degraded.append("clickhouse_error")
         log.error(e)
 
     fp_ok = False
@@ -185,7 +187,11 @@ async def health(
         errors.append("anonc_manifest_unreachable")
         log.error(f"Error retrieving manifest: {e}")
 
-    status, code = ("ok", 200) if len(errors) == 0 else ("fail", 503)
+    if errors:
+        status, code = "fail", 503
+    else:
+        status, code = ("degraded", 200) if degraded else ("ok", 200)
+    errors += degraded
     result = {
         "status": status,
         "errors": errors,
