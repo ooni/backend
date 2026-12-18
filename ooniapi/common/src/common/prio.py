@@ -22,7 +22,6 @@ blockdiag {
 ```
 """
 
-from functools import lru_cache
 import random
 from typing import Annotated, Dict, List, Tuple
 import logging
@@ -192,9 +191,18 @@ def failover_fetch_citizenlab_data(clickhouse: Clickhouse) -> Dict[str, List[CTZ
     return out
 
 
-@lru_cache
-def failover_test_lists_cache(clickhouse: ClickhouseDep):
-    return failover_fetch_citizenlab_data(clickhouse)
+_failover_test_lists: Dict[str, List[CTZ]] = {}
+
+
+def failover_test_lists_cache(clickhouse: ClickhouseDep) -> Dict[str, List[CTZ]]:
+    """The list failover_generate_test_list uses: fetched the first time ClickHouse
+    answers, then kept, so that it's there when ClickHouse isn't"""
+    if not _failover_test_lists:
+        try:
+            _failover_test_lists.update(failover_fetch_citizenlab_data(clickhouse))
+        except Exception as e:
+            log.error(f"Unable to fetch the failover test list: {e}")
+    return _failover_test_lists
 
 
 FailoverTestListDep = Annotated[
