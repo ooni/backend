@@ -600,7 +600,8 @@ def get_oonirun_link_revisions(
     return OONIRunLinkRevisions(revisions=revisions)
 
 
-USER_AGENT_PATTERN = r"^([a-zA-Z0-9\-\_]+),([a-zA-Z0-9\-\_\.]+),([a-zA-Z0-9\ ]+),([a-zA-Z0-9\-\_]+),([a-zA-Z0-9\-\_\.]+),([a-zA-Z0-9\-\_\.]+)$"
+USER_AGENT_PATTERN = r"^([a-zA-Z0-9\-\_]+),([a-zA-Z0-9\-\_\.]+),([a-zA-Z0-9\ ]+),([a-zA-Z0-9\-\_]+),([a-zA-Z0-9\-\_\.]+),([a-zA-Z0-9\-\_\.]+)(,([a-zA-Z0-9\-\_]+),([a-zA-Z0-9\-\_\.]+)(,protocol-version,([a-zA-Z0-9\-\_\.]+))?)?$"
+USER_AGENT_FORMAT_DESC = "Expected format: <software_name>,<software_version>,<platform>,<engine_name>,<engine_version>,<engine_version_full>[,<passport_name>,<passport_version>[,protocol-version,<protocol_version>]]"
 
 
 @router.post(
@@ -626,8 +627,17 @@ def get_oonirun_link_engine_descriptor(
         Optional[str],
         Header(
             pattern=USER_AGENT_PATTERN,
-            error_message="Expected format: <software_name>,<software_version>,<platform>,<engine_name>,<engine_version>,<engine_version_full>",
-            description="Expected format: <software_name>,<software_version>,<platform>,<engine_name>,<engine_version>,<engine_version_full>",
+            error_message=USER_AGENT_FORMAT_DESC,
+            description=USER_AGENT_FORMAT_DESC,
+        ),
+    ] = None,
+    x_oo_user_agent: Annotated[
+        Optional[str],
+        Header(
+            alias="X-OO-User-Agent",
+            pattern=USER_AGENT_PATTERN,
+            error_message=USER_AGENT_FORMAT_DESC,
+            description=USER_AGENT_FORMAT_DESC,
         ),
     ] = None,
     x_ooni_credentials: Annotated[
@@ -643,7 +653,11 @@ def get_oonirun_link_engine_descriptor(
         revision = None
 
     platform = None
-    if useragent is not None:
+    ua = x_oo_user_agent or useragent
+    if ua is not None:
+        fields = ua.split(",")
+        for _ in range(len(fields), 10):
+            fields.append("") # probe never sends empty strings
         (
             software_name,
             software_version,
@@ -651,7 +665,11 @@ def get_oonirun_link_engine_descriptor(
             engine_name,
             engine_version,
             engine_version_full,
-        ) = useragent.split(",")
+            passport_name,
+            passport_version,
+            _,
+            protocol_version,
+        ) = fields
         # TODO Log this metadata
 
     q = db.query(models.OONIRunLink).filter(
