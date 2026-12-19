@@ -6,7 +6,10 @@ from typing import Dict, Any
 from fastapi import status
 from typing import Tuple
 import ujson
+import ooniauth_py
 from ooniauth_py import UserState
+
+PROTOCOL_VERSION_HEADER = {"X-Protocol-Version": ooniauth_py.get_protocol_version()}
 
 def getj(client : Client, url: str, params: Dict[str, Any] = {}) -> Dict[str, Any]:
     resp = client.get(url)
@@ -35,7 +38,7 @@ def setup_user(client) -> Tuple[UserState, str, int]: # user, manifest version, 
     resp = postj(client, "/api/v1/sign_credential", json = {
         "credential_sign_request" : req,
         "manifest_version" : manifest['meta']['version']
-    })
+    }, headers = PROTOCOL_VERSION_HEADER)
     user.handle_registration_response(resp['credential_sign_response'])
 
     return (user, manifest['meta']['version'], resp['emission_day'])

@@ -1,4 +1,5 @@
 import logging
+import secrets
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -11,10 +12,14 @@ from clickhouse_driver import Client as ClickhouseClient
 from datetime import datetime, timezone
 from fastapi.testclient import TestClient
 from freezegun import freeze_time
+from pytest_postgresql import factories
 
 from oonimeasurements.common.config import Settings
 from oonimeasurements.common.dependencies import get_settings
+from oonimeasurements.common.rate_limit_quotas import RateLimiterMiddleware
 from oonimeasurements.main import create_app, setup_router
+
+from .utils import get_postgresql_url
 
 THIS_DIR = Path(__file__).parent.resolve()
 
@@ -25,13 +30,14 @@ def log():
 
 
 @pytest.fixture
-def app(db, valkey_server):
+def app(db, valkey_server, postgresql):
     app = create_app()
 
     settings_override = make_override_get_settings(
         app_name="oonimeasurements",
         valkey_url=valkey_server,
         clickhouse_url=db,
+        postgresql_url=get_postgresql_url(postgresql),
         jwt_encryption_key="super_secure",
         prometheus_metrics_password="super_secure",
         account_id_hashing_key="super_secure",
@@ -143,6 +149,56 @@ def db(clickhouse_server):
     yield create_db_for_fixture(conn_url=clickhouse_server)
 
 
+def run_migrations(host, port, user, dbname, password, **kwargs):
+    from alembic import command
+    from alembic.config import Config
+
+    db_url = f"postgresql://{user}:{password or ''}@{host}:{port}/{dbname}"
+    migrations_path = (THIS_DIR.parent / "src" / "oonimeasurements" / "common" / "alembic").resolve()
+
+    alembic_cfg = Config()
+    alembic_cfg.set_main_option("script_location", str(migrations_path))
+    alembic_cfg.set_main_option("sqlalchemy.url", db_url)
+    command.upgrade(alembic_cfg, "head")
+
+
+# Migrations run once per session on a template database, and each test gets
+# a fresh copy of it through the `postgresql` fixture
+postgresql_proc = factories.postgresql_proc(load=[run_migrations])
+postgresql = factories.postgresql("postgresql_proc")
+
+
+@pytest.fixture
+def token_app(app, valkey_server, postgresql, db):
+    app.add_middleware(
+        RateLimiterMiddleware,
+        valkey_url=valkey_server,
+        # Low enough to be hit if tokens were rate limited
+        rate_limits="1/minute",
+        postgresql_url=get_postgresql_url(postgresql),
+        clickhouse_url=db,
+        api_token_cache_ttl=0,
+    )
+
+    # Helper handler to test the token-based authentication
+    @app.get("/tokentest/{param}")
+    async def tokentest(param: str):
+        return {"param": param}
+
+    return app
+
+
+@pytest.fixture
+def token_client(token_app):
+    # As a context manager, requests share one event loop. 
+    # Otherwise the async valkey connection pool breaks 
+    # between requests.
+    # Each test gets its own address, so IP quota isn't shared between tests
+    headers = {"X-Forwarded-For": "10.0.0." + secrets.token_hex(4)}
+    with TestClient(token_app, headers=headers) as client:
+        yield client
+
+
 def make_override_get_settings(**kw):
     def override_get_settings():
         return Settings(**kw)
@@ -215,8 +271,11 @@ def set_since_and_until_params(since, until):
 
 
 @pytest.fixture()
-def fixed_time():
-    fixed_now = datetime(2026, 2, 1, 0, 0, 0, tzinfo=timezone.utc)
+def fixed_time(request):
+    # a test can pick another time with indirect parametrization
+    fixed_now = getattr(
+        request, "param", datetime(2026, 2, 1, 0, 0, 0, tzinfo=timezone.utc)
+    )
     with freeze_time(fixed_now):
         yield fixed_now
 
@@ -229,16 +288,41 @@ def insert_fastpath(db):
     Note that we can't truncate fastpath as it has fixtures that other tests
     might need, so we delete only the entries inserted by the test
     """
-    ch = ClickhouseClient.from_url(db)
     test_names = set()
+    with ClickhouseClient.from_url(db) as ch:
 
-    def insert(rows):
-        test_names.update(r["test_name"] for r in rows)
-        ch.execute(f"INSERT INTO fastpath ({', '.join(rows[0])}) VALUES", rows)
+        def insert(rows):
+            test_names.update(r["test_name"] for r in rows)
+            ch.execute(f"INSERT INTO fastpath ({', '.join(rows[0])}) VALUES", rows)
 
-    yield insert
-    for tn in test_names:
-        ch.execute(
-            "ALTER TABLE fastpath DELETE WHERE test_name = %(tn)s SETTINGS mutations_sync = 1",
-            {"tn": tn},
-        )
+        yield insert
+        for tn in test_names:
+            ch.execute(
+                "ALTER TABLE fastpath DELETE WHERE test_name = %(tn)s SETTINGS mutations_sync = 1",
+                {"tn": tn},
+            )
+
+
+@pytest.fixture
+def insert_rows(db):
+    """
+    Insert rows into a table; they are deleted on teardown by the values they
+    have in the delete_by column, so that tests that run later don't see them.
+
+    The test database is shared by the whole session, and closing the
+    connection doesn't undo an INSERT.
+    """
+    inserted = []
+    with ClickhouseClient.from_url(db) as ch:
+
+        def insert(table, rows, delete_by):
+            inserted.append((table, delete_by, tuple({r[delete_by] for r in rows})))
+            # table and column names come from tests, never from user input
+            ch.execute(f"INSERT INTO {table} ({', '.join(rows[0])}) VALUES", rows)
+
+        yield insert
+        for table, column, values in inserted:
+            ch.execute(
+                f"ALTER TABLE {table} DELETE WHERE {column} IN %(values)s SETTINGS mutations_sync = 1",
+                {"values": values},
+            )
