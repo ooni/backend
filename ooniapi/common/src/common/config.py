@@ -26,6 +26,10 @@ class Settings(BaseSettings):
     rate_limits: str = "10/minute;400000/day;200000/7day"
     rate_limits_whitelisted_ipaddrs: List[str] = []
     rate_limits_unmetered_pages: List[str] = []
+    # How long API tokens are cached before being looked up again
+    api_token_cache_ttl: int = 60
+    # Record API token usage in clickhouse
+    api_token_usage_enabled: bool = True
 
     admin_emails: List[str] = [
         "admin@ooni.org",
@@ -79,7 +83,7 @@ class Settings(BaseSettings):
         "Minimum `ooniauth-core` version supported by the backend. If a measurement is signed with "
         "a version older than this, an error will be returned to the probe. "
         "Expected format: x.y.z",
-        default="0.1.0"
+        default="0.2.0"
     )
 
     # ooniprobe client configuration
