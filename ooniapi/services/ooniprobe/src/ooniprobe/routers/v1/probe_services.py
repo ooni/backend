@@ -30,6 +30,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ...common.anonymous_credentials import VerificationStatus
 from ...common.auth import create_jwt, decode_jwt, jwt
+from ...common.config import Settings
 from ...common.dependencies import ClickhouseDep
 from ...common.errors import AddressNotFoundError
 from ...common.prio import (
@@ -766,10 +767,28 @@ class RegisterResponse(BaseModel):
 # TODO: choose a better name for this endpoint
 @router.post("/sign_credential", tags=["anonymous_credentials"])
 def sign_credential(
-    register_request: RegisterRequest, manifest: ManifestDep, settings: SettingsDep
+    register_request: RegisterRequest,
+    manifest: ManifestDep,
+    settings: SettingsDep,
+    x_protocol_version: str = Header(
+        default="0.1.0",
+        description="`ooniauth-core` protocol version used by the probe. "
+        "Defaults to 0.1.0, the original version, when not sent",
+    ),
 ) -> RegisterResponse:
     if register_request.manifest_version != manifest.meta.version:
         _raise_manifest_not_found(register_request.manifest_version)
+
+    version_error = _check_protocol_version(x_protocol_version, settings)
+    if version_error is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": version_error,
+                "message": f"Unsupported protocol version: {x_protocol_version}. "
+                f"Minimum supported: {settings.minimum_anonc_protocol_version}",
+            },
+        )
 
     protocol_state = ServerState.from_creds(
         manifest.manifest.public_parameters, settings.anonc_secret_key
@@ -1113,21 +1132,9 @@ def _verify_submit(
         return VerificationStatus.UNVERIFIED, "incomplete_anonc_fields", None
 
     # Check protocol version
-    try:
-        probe_version_tup = _parse_version_tuple(submit_request.protocol_version)
-        min_version_tup = _parse_version_tuple(
-            settings.minimum_anonc_protocol_version
-        )
-
-        if probe_version_tup < min_version_tup:
-            log.error(f"Probe version too old: {submit_request.protocol_version} < {settings.minimum_anonc_protocol_version}")
-            return VerificationStatus.UNVERIFIED, "protocol_version_too_old", None
-
-    except Exception as e:
-        log.error(f"Unable to parse version string. probe version = {submit_request.protocol_version}, "
-        f"minimum protocol version = {settings.minimum_anonc_protocol_version}. Error: {e}"
-        )
-        return VerificationStatus.UNVERIFIED, "invalid_protocol_version", None
+    version_error = _check_protocol_version(submit_request.protocol_version, settings)
+    if version_error is not None:
+        return VerificationStatus.UNVERIFIED, version_error, None
 
     # Get the age range and minimum measurement count for this request
     age_range, min_msm_count = get_ranges_from_policy(
@@ -1189,6 +1196,29 @@ def _clear_sensitive_data(data : dict[str, Any]):
 
 def _parse_version_tuple(version: str) -> tuple[int, ...]:
     return tuple(int(n) for n in version.split("."))
+
+
+def _check_protocol_version(probe_version: str, settings: Settings) -> str | None:
+    """
+    Checks the probe's protocol version against the minimum supported one.
+
+    Returns None if supported, otherwise an error string:
+    "protocol_version_too_old" or "invalid_protocol_version"
+    """
+    try:
+        probe_version_tup = _parse_version_tuple(probe_version)
+        min_version_tup = _parse_version_tuple(settings.minimum_anonc_protocol_version)
+    except Exception as e:
+        log.error(f"Unable to parse version string. probe version = {probe_version}, "
+        f"minimum protocol version = {settings.minimum_anonc_protocol_version}. Error: {e}"
+        )
+        return "invalid_protocol_version"
+
+    if probe_version_tup < min_version_tup:
+        log.error(f"Probe version too old: {probe_version} < {settings.minimum_anonc_protocol_version}")
+        return "protocol_version_too_old"
+
+    return None
 
 def get_ranges_from_policy(
     policy: List[PolicyEntry], probe_cc: str, probe_asn: str

@@ -373,8 +373,16 @@ def test_is_confirmed():
     matched = core.Fingerprint(expected_countries=["ZZ"], scope="bogus")
     assert not core.is_confirmed("ZZ", matched)
 
+    # isp/nat scopes no longer confirm without a matching cc
     matched = core.Fingerprint(expected_countries=[], scope="nat")
-    assert core.is_confirmed("IT", matched)
+    assert not core.is_confirmed("IT", matched)
+
+    matched = core.Fingerprint(expected_countries=["FR"], scope="isp")
+    assert not core.is_confirmed("IT", matched)
+
+    # Never confirm false positives, even with a matching cc
+    matched = core.Fingerprint(expected_countries=["IT"], scope="fp")
+    assert not core.is_confirmed("IT", matched)
 
 
 def test_score_measurement_confirmed(fprints):
