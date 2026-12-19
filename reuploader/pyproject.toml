@@ -45,6 +45,14 @@ Source = "https://github.com/ooni/backend"
 [tool.hatch.version]
 path = "src/reuploader/__about__.py"
 
+[tool.hatch.envs.default]
+dependencies = [
+  "pytest ~= 9.0.2",
+]
+
+[tool.hatch.envs.default.scripts]
+test = "pytest {args:tests}"
+
 [project.scripts]
 reuploader = "reuploader.main:main"
 
