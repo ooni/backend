@@ -27,7 +27,6 @@ from ..common.auth import (
 )
 from ..common.prio import generate_test_list
 from ..common.dependencies import ClickhouseDep, PostgresDep
-from uuid import uuid4
 
 
 log = logging.getLogger(__name__)
@@ -643,6 +642,7 @@ def get_oonirun_link_engine_descriptor(
         assert revision_number == "latest"
         revision = None
 
+    platform = None
     if useragent is not None:
         (
             software_name,
@@ -670,8 +670,10 @@ def get_oonirun_link_engine_descriptor(
     assert isinstance(revision, int)
 
     nettests, date_created = get_nettests(res, revision)
+
     for nt in nettests:
         populate_dynamic_lists(nt, meta, clickhouse)
+
 
     return OONIRunLinkEngineDescriptor(
         nettests=nettests,
