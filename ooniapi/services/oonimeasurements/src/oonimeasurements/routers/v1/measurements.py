@@ -5,7 +5,6 @@ Measurements API
 import gzip
 import json
 import logging
-import math
 import string
 import time
 from datetime import datetime, timedelta, timezone
@@ -111,7 +110,7 @@ def _fetch_jsonl_measurement_body_from_s3(
 )
 def get_measurement(
     measurement_uid: str,
-    download: bool,
+    download: bool = False,
     db=Depends(get_clickhouse_session),
     settings=Depends(get_settings),
 ):
@@ -280,6 +279,107 @@ def _fetch_measurement_body(
     raise MeasurementNotFound
 
 
+class MsmtOutcome(str, Enum):
+    """
+    Verdict for the measurement, computed by the backend.
+
+    - `ok`: no anomaly detected
+    - `anomaly`: signs of blocking were detected
+    - `confirmed`: blocking was confirmed (e.g. a known blockpage)
+    - `failed`: the measurement failed
+    - `down`: analysis indicates the target was down rather than blocked
+    - `error`: analysis is inconclusive
+    """
+
+    OK = "ok"
+    ANOMALY = "anomaly"
+    CONFIRMED = "confirmed"
+    FAILED = "failed"
+    DOWN = "down"
+    ERROR = "error"
+
+
+class AnalysisLayer(BaseModel):
+    """
+    Analysis details for a specific layer
+    """
+    blocked: float
+    down: float
+    ok: float
+    top_failure: Optional[str] = None
+    top_rule_id: Optional[str] = None
+
+
+class FastpathAnalysis(BaseModel):
+    """
+    Preliminary analysis performed by the fastpath
+    """
+    anomaly: bool
+    confirmed: bool
+    failure: bool
+    # several types of blocking can happen at the same time
+    blocking_type: List[str] = []
+
+
+class FinalAnalysis(BaseModel):
+    """
+    Final analysis performed by the analysis pipeline
+    """
+    # layer of blocking: dns, tcp, tls
+    # several types of blocking can happen at the same time
+    blocking_type: List[str] = []
+    dns: AnalysisLayer
+    tcp: AnalysisLayer
+    tls: AnalysisLayer
+
+
+# Tests analysed by the analysis pipeline, the ones producing web observations.
+# Other tests have no delayed analysis, so their fastpath analysis is final.
+# You can check the list of test_names processed by the pipeline with the
+# following query:
+# SELECT DISTINCT test_name FROM analysis_web_measurement
+# TODO: if oonipipeline is ever imported in the backend, derive this from
+# NETTEST_TRANSFORMERS so it can't drift from the pipeline
+ANALYSED_TEST_NAMES = {
+    "web_connectivity",
+    "dnscheck",
+    "telegram",
+    "whatsapp",
+    "signal",
+    "facebook_messenger",
+    "tor",
+    "echcheck",
+    "browser_web",
+    "stunreachability",
+    "urlgetter",
+}
+
+
+class MeasurementOutcome(BaseModel):
+    outcome: MsmtOutcome = Field(
+        description=(
+            "Analysis outcome for this measurement. It can change over time "
+            "after the measurement is analysed by the pipeline and more "
+            "details are available. This is guaranteed to only change once."
+        )
+    )
+    fastpath_analysis: FastpathAnalysis = Field(
+        description=(
+            "Preliminary analysis performed by the fastpath as soon as the "
+            "measurement is received. Prefer `final_analysis` when available."
+        ),
+    )
+    final_analysis: Optional[FinalAnalysis] = Field(
+        default=None,
+        description=(
+            "Final analysis performed by the analysis pipeline, it takes up to "
+            "1h after the measurement arrives to be available. "
+        ),
+    )
+    analysis_ready: bool
+    analysis_supported: bool
+
+
 class MeasurementMeta(BaseModel):
     input: Optional[str] = None
     measurement_start_time: Optional[datetime] = None
@@ -296,13 +396,16 @@ class MeasurementMeta(BaseModel):
     raw_measurement: Optional[str] = None
     category_code: Optional[str] = None
     verification_status: Optional[VerificationStatus] = _VerificationStatusField
+    analysis: Optional[MeasurementOutcome] = None
 
     @field_serializer("measurement_start_time", "test_start_time")
     def format_ts(self, v: datetime) -> str:
         return v.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def format_msmt_meta(msmt_meta: dict) -> MeasurementMeta:
+def format_msmt_meta(
+    msmt_meta: dict, outcome: Optional[MeasurementOutcome] = None
+) -> MeasurementMeta:
     formatted_msmt_meta = MeasurementMeta(
         input=msmt_meta["input"],
         measurement_start_time=msmt_meta["measurement_start_time"],
@@ -319,60 +422,168 @@ def format_msmt_meta(msmt_meta: dict) -> MeasurementMeta:
         category_code=msmt_meta.get("category_code", None),
         verification_status=VerificationStatus.from_code(
             msmt_meta["is_verified"]
-        )
+        ),
     )
+    if outcome is not None:
+        # only set when given, so it's excluded from the response otherwise
+        formatted_msmt_meta.analysis = outcome
     return formatted_msmt_meta
 
 
-def _get_measurement_meta_clickhouse(
-    db: ClickhouseClient, report_id: str, input_: Optional[str]
-) -> MeasurementMeta:
-    # Given report_id + input, fetch measurement data from fastpath table
-    query = "SELECT * FROM fastpath "
-    if input_ is None:
-        # fastpath uses input = '' for empty values
-        query += "WHERE report_id = :report_id AND input = '' "
-    else:
-        # Join citizenlab to return category_code (useful only for web conn)
-        query += """
-        LEFT OUTER JOIN citizenlab ON citizenlab.url = fastpath.input
-        WHERE fastpath.input = :input
-        AND fastpath.report_id = :report_id
-        """
-    query_params = dict(input=input_, report_id=report_id)
-    query += "LIMIT 1"
-    msmt_meta = query_click_one_row(db, sql.text(query), query_params, query_prio=3)
-    if not msmt_meta:
-        return MeasurementMeta()  # measurement not found
-    if msmt_meta["probe_asn"] == 0:
-        # https://ooni.org/post/2020-ooni-probe-asn-incident-report/
-        # https://github.com/ooni/explorer/issues/495
-        return MeasurementMeta()  # unwanted
-
-    return format_msmt_meta(msmt_meta)
+def _get_fastpath_analysis(msmt_meta: dict) -> FastpathAnalysis:
+    return FastpathAnalysis(
+        anomaly=msmt_meta["anomaly"] == "t",
+        confirmed=msmt_meta["confirmed"] == "t",
+        failure=msmt_meta["msm_failure"] == "t",
+        # TODO: fastpath only reports one blocking type for now
+        blocking_type=[msmt_meta["blocking_type"]] if msmt_meta.get("blocking_type") else [],
+    )
 
 
-def _get_measurement_meta_by_uid(
-    db: ClickhouseClient, measurement_uid: str
-) -> MeasurementMeta:
-    """
-    Get measurement meta from measurement_uid
-    """
-    query = """SELECT * FROM fastpath
-        LEFT OUTER JOIN citizenlab ON citizenlab.url = fastpath.input
+# A layer is blocked when its blocked score is above this value
+BLOCKED_THRESHOLD = 0.5
+
+
+def _get_final_analysis(db: ClickhouseClient, measurement_uid: str) -> Optional[FinalAnalysis]:
+    # replacing merge tree, it can be duplicated for a while, most likely
+    # during a backfill.
+    layer_names = ("dns", "tcp", "tls")
+    cols = []
+    for name in layer_names:
+        for col in ("{}_blocked", "{}_down", "{}_ok", "top_{}_failure", "top_{}_rule_id"):
+            cols.append(col.format(name))
+
+    # Only pick the columns we need
+    query = f"""SELECT {", ".join(cols)} FROM analysis_web_measurement
         WHERE measurement_uid = :uid
+        ORDER BY greatest(dns_blocked, tcp_blocked, tls_blocked) DESC, domain
         LIMIT 1
     """
-    query_params = dict(uid=measurement_uid)
-    msmt_meta = query_click_one_row(db, sql.text(query), query_params, query_prio=3)
-    if not msmt_meta:
-        return MeasurementMeta()  # measurement not found
-    if msmt_meta["probe_asn"] == 0:
+    analysis = query_click_one_row(db, sql.text(query), dict(uid=measurement_uid))
+    if analysis is None:
+        return None
+
+    layers = {
+        name: AnalysisLayer(
+            blocked=analysis[f"{name}_blocked"],
+            down=analysis[f"{name}_down"],
+            ok=analysis[f"{name}_ok"],
+            top_failure=analysis[f"top_{name}_failure"],
+            top_rule_id=analysis[f"top_{name}_rule_id"] or None,
+        )
+        for name in layer_names
+    }
+    # Layers likely blocked, most blocked first
+    blocking_type = [
+        name
+        for name, analysis in layers.items()
+        if analysis.blocked > BLOCKED_THRESHOLD
+    ]
+    blocking_type = sorted(
+        blocking_type,
+        key=lambda name: layers[name].blocked,
+        reverse=True
+    )
+
+    return FinalAnalysis(blocking_type=blocking_type, **layers)
+
+
+def _get_measurement_outcome(
+    db: ClickhouseClient, msmt_meta: dict
+) -> MeasurementOutcome:
+    """
+    Compute outcome, fastpath_analysis, final_analysis and analysis_ready for
+    a fastpath row. The outcome is CONFIRMED whenever fastpath confirmed
+    blocking. Otherwise it comes from the final analysis when available, and
+    from the fastpath analysis otherwise.
+
+    Fastpath has stronger support for fingerprinting, which is the strongest
+    form of confirmation. When the fastpath shows a confirmation is
+    because it detected a known blocking fingerprint.
+    """
+    fastpath = _get_fastpath_analysis(msmt_meta)
+    final = _get_final_analysis(db, msmt_meta["measurement_uid"])
+    analysis_supported = msmt_meta["test_name"] in ANALYSED_TEST_NAMES
+    # tests without delayed analysis are ready with the fastpath analysis only
+    analysis_ready = final is not None or not analysis_supported
+
+    if fastpath.confirmed:
+        fastpath_outcome = MsmtOutcome.CONFIRMED
+    elif fastpath.failure:
+        fastpath_outcome = MsmtOutcome.FAILED
+    elif fastpath.anomaly:
+        fastpath_outcome = MsmtOutcome.ANOMALY
+    else:
+        fastpath_outcome = MsmtOutcome.OK
+
+    # Fastpath confirmation always wins, otherwise the final analysis is
+    # assumed to be right when available
+    outcome = fastpath_outcome
+    if final is not None and not fastpath.confirmed:
+        layers = [ly for ly in (final.dns, final.tcp, final.tls) if ly.blocked + ly.down + ly.ok > 0]
+        down = max((layer.down for layer in layers), default=0)
+        ok = max((layer.ok for layer in layers), default=0)
+        if final.blocking_type:
+            # any blocked layer makes it an anomaly, even if others are ok
+            outcome = MsmtOutcome.ANOMALY
+        elif down > ok:
+            outcome = MsmtOutcome.DOWN
+        elif ok > down:
+            outcome = MsmtOutcome.OK
+        else:
+            # we don't know what to say here
+            outcome = MsmtOutcome.ERROR
+
+        if outcome != fastpath_outcome:
+            log.info(
+                f"Final analysis outcome '{outcome.value}' differs from fastpath "
+                f"outcome '{fastpath_outcome.value}' for {msmt_meta['measurement_uid']}"
+            )
+
+    return MeasurementOutcome(
+        outcome=outcome,
+        fastpath_analysis=fastpath,
+        final_analysis=final,
+        analysis_ready=analysis_ready,
+        analysis_supported=analysis_supported,
+    )
+
+
+def _get_fastpath_row(
+    db: ClickhouseClient,
+    measurement_uid: Optional[str] = None,
+    report_id: Optional[str] = None,
+    input_: Optional[str] = None,
+) -> Optional[dict]:
+    """
+    Get the fastpath row by measurement_uid, or by report_id + input.
+    None if missing or unwanted
+    """
+    if measurement_uid:
+        query = """SELECT * FROM fastpath
+            LEFT OUTER JOIN citizenlab ON citizenlab.url = fastpath.input
+            WHERE measurement_uid = :uid
+        """
+    elif input_ is None:
+        # fastpath uses input = '' for empty values
+        query = "SELECT * FROM fastpath WHERE report_id = :report_id AND input = '' "
+    else:
+        # Join citizenlab to return category_code (useful only for web conn)
+        query = """SELECT * FROM fastpath
+            LEFT OUTER JOIN citizenlab ON citizenlab.url = fastpath.input
+            WHERE fastpath.input = :input
+            AND fastpath.report_id = :report_id
+        """
+    query += "LIMIT 1"
+    query_params = dict(uid=measurement_uid, report_id=report_id, input=input_)
+    row = query_click_one_row(db, sql.text(query), query_params, query_prio=3)
+    if not row:
+        return None  # measurement not found
+    if row["probe_asn"] == 0:
         # https://ooni.org/post/2020-ooni-probe-asn-incident-report/
         # https://github.com/ooni/explorer/issues/495
-        return MeasurementMeta()  # unwanted
-
-    return format_msmt_meta(msmt_meta)
+        return None  # unwanted
+    return row
 
 
 @router.get("/v1/raw_measurement")
@@ -404,30 +615,23 @@ async def get_raw_measurement(
     You should always provide at the least one of: `report_id`, `measurement_uid`
     """
     # This is used by Explorer to let users download msmts
-    if measurement_uid:
-        log.info(f"get_raw_measurement {measurement_uid}")
-        msmt_meta = await run_in_threadpool(
-            _get_measurement_meta_by_uid, db, measurement_uid
-        )
-
-    elif report_id:
-        log.info(f"get_raw_measurement {report_id} {input}")
-        msmt_meta = await run_in_threadpool(
-            _get_measurement_meta_clickhouse, db, report_id, input
-        )
-    else:
+    if not measurement_uid and not report_id:
         raise HTTPException(
             status_code=400,
             detail="Either report_id or measurement_uid must be provided",
         )
 
-    if msmt_meta.report_id:
+    row = await run_in_threadpool(
+        _get_fastpath_row, db, measurement_uid, report_id, input
+    )
+
+    if row is not None:
         body = await run_in_threadpool(
             _fetch_measurement_body,
             db,
             settings,
-            msmt_meta.report_id,
-            msmt_meta.measurement_uid,
+            row["report_id"],
+            row["measurement_uid"],
         )
     else:
         body = "{}"
@@ -514,21 +718,25 @@ async def get_measurement_meta(
     Get metadata on one measurement by measurement_uid or report_id + input
     """
 
-    if request.measurement_uid:
-        log.info(f"get_measurement_meta {request.measurement_uid}")
-        msmt_meta = await run_in_threadpool(
-            _get_measurement_meta_by_uid, db, request.measurement_uid
-        )
-    elif request.report_id:
-        log.info(f"get_measurement_meta {request.report_id} {input}")
-        msmt_meta = await run_in_threadpool(
-            _get_measurement_meta_clickhouse, db, request.report_id, request.input
-        )
-    else:
+    if not request.measurement_uid and not request.report_id:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Missing measurement_uid or report_id. You should provide at the least one",
         )
+
+    row = await run_in_threadpool(
+        _get_fastpath_row,
+        db,
+        request.measurement_uid,
+        request.report_id,
+        request.input,
+    )
+
+    if row is None:
+        msmt_meta = MeasurementMeta()  # measurement not found
+    else:
+        outcome = await run_in_threadpool(_get_measurement_outcome, db, row)
+        msmt_meta = format_msmt_meta(row, outcome)
 
     if msmt_meta.probe_asn is not None and isinstance(msmt_meta.probe_asn, str):
         # Emulates old monolith behaviour of returning int as probe_asn
@@ -572,7 +780,14 @@ class ResultsMetadata(BaseModel):
     current_page: int = Field(title="")
     limit: int = Field(title="")
     next_url: Optional[str] = Field(title="")
-    offset: int = Field(title="")
+    offset: int = Field(
+        title="Offset",
+        deprecated=True,
+        description="Offset based pagination is deprecated. Prefer cursor-based"
+        " pagination implemented by the continuation `cont` token. This token"
+        " will be provided in the `next_url` field when no offset-based"
+        " pagination is used."
+    )
     pages: int = Field(title="")
     query_time: float = Field(title="")
 
@@ -585,10 +800,6 @@ class MeasurementList(BaseModel):
 def genurl(base_url: str, path: str, **kw) -> str:
     """Generate absolute URL for the API"""
     return urljoin(base_url, path) + "?" + urlencode(kw)
-
-
-class OrderBy(str, Enum):
-    measurement_start_time = "measurement_start_time"
 
 
 @router.get("/v1/measurements")
@@ -682,11 +893,12 @@ async def list_measurements(
         Optional[str], Query(description="Filter measurements by OONIRun ID.")
     ] = None,
     order_by: Annotated[
-        Optional[
-            OrderBy
-        ],  # Use an actual enum to enforce validation of ordering fields
+        # TODO Remove this in the near future
+        Optional[str],
         Query(
-            description="By which key the results should be ordered by (default: `null`)",
+            description="Deprecated, kept for compatibility. Results are always"
+            " ordered by `measurement_start_time` regardless of this field",
+            deprecated=True,
         ),
     ] = None,
     order: Annotated[
@@ -697,14 +909,25 @@ async def list_measurements(
         ),
     ] = "desc",
     offset: Annotated[
-        int, Query(description="Offset into the result set (default: 0)")
+        int, Query(description="Offset into the result set (default: 0). "
+            "Offset-based pagination is now deprecated, use the continuation token `cont` instead",
+            deprecated=True,
+        )
     ] = 0,
     limit: Annotated[
         int,
         Query(
-            description="Number of records to return (default: 100)", ge=0, le=1_000_000
+            description="Number of records to return (default: 100)", gt=0, le=1_000_000,
         ),
     ] = 100,
+    cont: Annotated [
+        str | None,
+        Query(
+            description="Continuation token: used to to determine the next page"
+            " of measurements to retrieve. Usually comes from the `next_url` "
+            "field in `metadata`."
+        )
+    ] = None,
     user_agent: Annotated[str | None, Header()] = None,
     db=Depends(get_clickhouse_session),
     settings=Depends(get_settings),
@@ -860,6 +1083,33 @@ async def list_measurements(
     elif failure is False:
         fpwhere.append(sql.text("fastpath.msm_failure = 'f'"))
 
+    # Cursor-based pagination. If cont is provided, it takes precedence over
+    # offset
+    if cont is not None:
+        offset = 0
+        # Direction of the comparator operators depends on the sorting order:
+        # order desc -> <, <=
+        # order asc -> >, >=
+        cont_x, cont_xe = ('<', '<=') if order.lower() == 'desc' else ('>', '>=')
+        fpwhere.append(
+            sql.text(
+                # Tuple comparison breaks indexing, so we have to specify the
+                # lexicographical comparision manually to leverage the table
+                # index
+                f"""
+                measurement_start_time {cont_xe} :cont_start_time AND
+                (measurement_start_time {cont_x} :cont_start_time OR measurement_uid {cont_x} :cont_msmt_uid)
+                """
+            )
+        )
+        try:
+            cont_start_time, cont_msmt_uid = _parse_cont(cont)
+        except ValueError as e:
+            raise HTTPException(status_code = status.HTTP_400_BAD_REQUEST, detail={"msg": str(e)})
+
+        query_params['cont_start_time'] = cont_start_time
+        query_params['cont_msmt_uid'] = cont_msmt_uid
+
     fpq_table = sql.table("fastpath")
 
     if input:
@@ -884,10 +1134,10 @@ async def list_measurements(
 
     fp_query = select("*").where(and_(*fpwhere)).select_from(fpq_table)
 
-    if order_by is None:
-        order_by = OrderBy("measurement_start_time")
-
-    fp_query = fp_query.order_by(text("{} {}".format(order_by.value, order)))
+    # Sorting by measurement_uid helps to make the sorting deterministic
+    fp_query = fp_query.order_by(
+        text(f"measurement_start_time {order}, measurement_uid {order}")
+    )
 
     # Assemble the "external" query. Run a final order by followed by limit and
     # offset
@@ -940,26 +1190,38 @@ async def list_measurements(
         if r.input_ == INULL:
             results[i].input_ = None
 
+    # Pages and count are unrealistic for how expensive they can get
     pages = -1
     count = -1
-    current_page = math.ceil(offset / limit) + 1
+    current_page = -1
 
     # We got less results than what we expected, we know the count and that
     # we are done
     if len(results) < limit:
-        count = offset + len(results)
-        pages = math.ceil(count / limit)
         next_url = None
     else:
-        # XXX this is too intensive. find a workaround
-        # count_start_time = time.time()
-        # count = q.count()
-        # pages = math.ceil(count / limit)
-        # current_page = math.ceil(offset / limit) + 1
-        # query_time += time.time() - count_start_time
         next_args = dict(request.query_params)
-        next_args["offset"] = str(offset + limit)
+        if offset != 0: # Legacy path
+            next_args["offset"] = str(offset + limit)
+            next_args.pop('cont', None)
+        else:
+            last_uid = results[-1].measurement_uid
+            if last_uid is None:
+                log.error("measurement_uid is null when it shouldn't")
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail = {"error":"invalid measurements found"}
+                )
+            next_args["cont"] = _make_cont(results[-1])
+            next_args["order"] = order
+            next_args.pop("offset", None)
         next_args["limit"] = str(limit)
+        # Pin the time window so that default since/until computed at request
+        # time don't shift between pages
+        if since is not None:
+            next_args["since"] = since.isoformat()
+        if until is not None:
+            next_args["until"] = until.isoformat()
         next_url = genurl(settings.base_url, "/api/v1/measurements", **next_args)
 
     query_time = time.time() - iter_start_time
@@ -975,6 +1237,26 @@ async def list_measurements(
     setcacheresponse("1m", response)
     return MeasurementList(metadata=metadata, results=results[:limit])
 
+_CONT_TOKEN_DATETIME_FMT = "%Y%m%d%H%M%S"
+def _make_cont(msm: Measurement) -> str:
+    """
+    Constructs a continuation token from a measurement
+    """
+    assert msm.measurement_start_time, "Invalid measurement: measurement_start_time is None"
+    start_time = datetime.strftime(msm.measurement_start_time, _CONT_TOKEN_DATETIME_FMT)
+    # measurement_uid doesn't have a -, we need a separator that won't be present
+    # in measurement_uid
+    return f"{start_time}-{msm.measurement_uid}"
+
+def _parse_cont(cont: str) -> tuple[datetime, str]:
+
+    try:
+        start_time_str, msm_uid = cont.split("-")
+        start_time = datetime.strptime(start_time_str, _CONT_TOKEN_DATETIME_FMT)
+        return start_time, msm_uid
+
+    except Exception as e:
+        raise ValueError(f"Invalid continuation token: {e}")
 
 class ErrorResponse(BaseModel):
     v: int
@@ -983,20 +1265,22 @@ class ErrorResponse(BaseModel):
 
 @router.get("/v1/torsf_stats")
 async def get_torsf_stats(
-    probe_cc: Annotated[Optional[str], Query(description="Two letter country code")],
+    response: Response,
+    probe_cc: Annotated[
+        Optional[str], Query(description="Two letter country code")
+    ] = None,
     since: Annotated[
         Optional[datetime],
         Query(
             description='Start date of when measurements were run (ex. "2016-10-20T10:30:00")'
         ),
-    ],
+    ] = None,
     until: Annotated[
         Optional[datetime],
         Query(
             description='End date of when measurement were run (ex. "2016-10-20T10:30:00")'
         ),
-    ],
-    response: Response,
+    ] = None,
     db=Depends(get_clickhouse_session),
 ):
     """
@@ -1013,6 +1297,7 @@ async def get_torsf_stats(
         sql.text("countIf(anomaly = 't') AS anomaly_count"),
         sql.text("countIf(confirmed = 't') AS confirmed_count"),
         sql.text("countIf(msm_failure = 't') AS failure_count"),
+        sql.text("count() AS measurement_count"),
     ]
     table = sql.table("fastpath")
     where = [sql.text("test_name = 'torsf'")]
@@ -1033,7 +1318,7 @@ async def get_torsf_stats(
 
     # Assemble query
     where_expr = and_(*where)
-    query = select(cols).where(where_expr).select_from(table)
+    query = select(*cols).where(where_expr).select_from(table)
 
     query = query.group_by(column("measurement_start_day"), column("probe_cc"))
     query = query.order_by(column("measurement_start_day"), column("probe_cc"))
@@ -1047,7 +1332,7 @@ async def get_torsf_stats(
             result.append(row)
         if cacheable:
             setcacheresponse("1d", response)
-        return Response({"v": 0, "result": result})
+        return {"v": 0, "result": result}
 
     except Exception as e:
         setnocacheresponse(response)

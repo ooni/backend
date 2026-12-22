@@ -59,6 +59,7 @@ def client_with_bad_settings():
 @pytest.fixture
 def client(alembic_migration, clickhouse_server):
     app.dependency_overrides[get_settings] = make_override_get_settings(
+        app_name="oonirun",
         postgresql_url=alembic_migration,
         jwt_encryption_key="super_secure",
         prometheus_metrics_password="super_secure",
@@ -73,7 +74,9 @@ def create_jwt(payload: dict) -> str:
     return jwt.encode(payload, "super_secure", algorithm="HS256")
 
 
-def create_session_token(account_id: str, role: str) -> str:
+def create_session_token(
+    account_id: str, role: str, email_address: str = "oonitarian@example.com"
+) -> str:
     now = int(time.time())
     payload = {
         "nbf": now,
@@ -81,7 +84,7 @@ def create_session_token(account_id: str, role: str) -> str:
         "exp": now + 10 * 86400,
         "aud": "user_auth",
         "account_id": account_id,
-        "email_address": "oonitarian@example.com",
+        "email_address": email_address,
         "login_time": None,
         "role": role,
     }
@@ -97,9 +100,21 @@ def client_with_user_role(client):
 
 
 @pytest.fixture
+def client_with_other_user_role(client):
+    client = TestClient(app)
+    jwt_token = create_session_token(
+        "1" * 16, "user", email_address="someoneelse@example.com"
+    )
+    client.headers = {"Authorization": f"Bearer {jwt_token}"}
+    yield client
+
+
+@pytest.fixture
 def client_with_admin_role(client):
     client = TestClient(app)
-    jwt_token = create_session_token("0" * 16, "admin")
+    jwt_token = create_session_token(
+        "9" * 16, "admin", email_address="admin@example.com"
+    )
     client.headers = {"Authorization": f"Bearer {jwt_token}"}
     yield client
 
@@ -173,7 +188,8 @@ def measurements(clickhouse_db, fixtures_data_dir):
         ms["measurement_start_time"] = date
         ms["test_start_time"] = date
 
-    query = "INSERT INTO fastpath VALUES"
+    # name the columns, as the fastpath does: the rest take their defaults
+    query = f"INSERT INTO fastpath ({', '.join(measurements[0])}) VALUES"
     insert_click(clickhouse_db, query, measurements)
 
     yield

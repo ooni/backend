@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import pytest
 
 route = "api/v1/aggregation/observations"
@@ -142,3 +143,22 @@ def test_oonidata_aggregation_observations_groupby_failure(
     assert "failure" in first_result.keys()
     assert "timestamp" in first_result.keys()
     assert "observation_count" in first_result.keys()
+
+
+def test_oonidata_aggregation_observations_filter_by_resolver_asn(client, insert_rows):
+    mst = datetime(2019, 3, 1, 12, tzinfo=timezone.utc)
+    rows = [
+        dict(
+            measurement_uid=f"20190301120000.00000{i}_ZZ_webconnectivity_resolverasn",
+            observation_idx=0, measurement_start_time=mst, resolver_asn=asn,
+            dns_failure="dns_nxdomain_error",
+        )
+        for i, asn in enumerate([64500, 64500, 64500, 64501, 64501])
+    ]
+    insert_rows("obs_web", rows, delete_by="measurement_uid")
+
+    params = {"resolver_asn": 64500, "since": "2019-03-01", "until": "2019-03-02"}
+    response = client.get(route, params=params)
+    assert response.status_code == 200, response.text
+    results = response.json()["results"]
+    assert sum(r["observation_count"] for r in results) == 3, results

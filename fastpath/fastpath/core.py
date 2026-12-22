@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, TypedDict
 from hashlib import sha512
+import re
 import binascii
 import logging
 import multiprocessing as mp
@@ -69,6 +70,7 @@ metrics = setup_metrics(name="fastpath")
 
 conf = Namespace()
 fingerprints_update_time = 0
+fingerprints_loaded = False
 
 FINGERPRINT_SCOPE_TO_LOCALITY = {
     "inst": "local",
@@ -958,13 +960,14 @@ def score_vanilla_tor(msm: dict) -> dict:
 
 def is_confirmed(probe_cc: str, fp: Fingerprint) -> bool:
     """Checks if a matching fingerprint represents confiremed blocking"""
+
+    # Never confirm false positives
+    if fp['scope'] == 'fp':
+        return False
+
+    # We only confirm a blocking when it matches the probe's cc.
     if probe_cc != "ZZ" and probe_cc in fp["expected_countries"]:
         # The fingerprint matches a specific country
-        return True
-
-    if fp["scope"] in ("isp", "nat"):
-        # Any fingerprint with such scopes matches even if
-        # expected_countries is empty or contains unrelated CCs
         return True
 
     return False
@@ -1030,7 +1033,10 @@ def score_web_connectivity(msm: dict, matches: list) -> dict:
     probe_blocking = tk.get("blocking")
     if probe_blocking in blocking_types:
         scores["blocking_general"] = 1.0
-        scores["analysis"] = {"blocking_type": tk["blocking"]}
+        # Add blocking_type to "analysis" without discarding the WC 0.5 x_
+        # flags that may have been set into it above.
+        scores.setdefault("analysis", {})
+        scores["analysis"]["blocking_type"] = tk["blocking"]
 
     elif probe_blocking == False:
         pass
@@ -1646,6 +1652,12 @@ def flag_measurements_with_wrong_date(msm: dict, msmt_uid: str, scores: dict) ->
         scores["accuracy"] = 0.0
         scores["msg"] = "Measurement start time too old"
 
+# {ts}_{cc}_{test_name}_{hash}, as built by the API's measurement submission.
+# test_name is limited to the characters the collector spec allows (ooni/spec
+# backends/bk-003-collector.md), less the underscores the API removes.
+MSMT_UID_RE = re.compile(r"[0-9]{14}\.[0-9]{6}_[A-Z0-9]{2}_[0-9A-Za-z.+-]+_[0-9a-f]{16}")
+
+
 def write_measurement_to_disk(msm_tup) -> None:
     """Write this measurement to disk so that it can be
     processed by the measurement uploader
@@ -1656,6 +1668,11 @@ def write_measurement_to_disk(msm_tup) -> None:
 
     # msmt_uid is a unique id based on upload time, cc, testname and hash
     data, measurement, msmt_uid = msm_tup
+    # it names the file and its directory: only accept the format the API
+    # generates
+    if MSMT_UID_RE.fullmatch(msmt_uid) is None:
+        log.error(f"Discarding measurement with malformed msmt_uid {msmt_uid!r}")
+        return
     ts, cc, test_name, h = msmt_uid.split("_")
 
     hour = ts[:10] #only take until the hour
@@ -1869,33 +1886,47 @@ def prepare_fingerprints(dns_fp, http_fp):
     return dict(dns=dns, http=http)
 
 
+# How often workers refresh fingerprints, and how soon they retry a failed
+# refresh
+FINGERPRINTS_REFRESH_SECONDS = 3600
+FINGERPRINTS_RETRY_SECONDS = 60
+
+
 def update_fingerprints_if_needed() -> None:
     """Fetches the fingerprints table, process the fps and updates global vars"""
     global fingerprints
+    global fingerprints_loaded
     global fingerprints_update_time
 
-    if fingerprints_update_time == 0:
-        # first run. Prepare staggered run.
+    now = time.time()
+    if fingerprints_update_time > now:
+        return  # too early
+
+    # The first successful load staggers the following refreshes across
+    # workers
+    delta = 0
+    if not fingerprints_loaded:
         try:
             mp_id = mp.current_process()._identity[0]
             delta = (mp_id * 10) % 600
             log.info(f"Fingerprint update for worker {mp_id} with stagger {delta}s")
         except IndexError:
             delta = 0  # Running without multiprocessing
-        fingerprints_update_time = int(time.time()) + 3600 + delta
-
-    elif fingerprints_update_time < time.time():
-        fingerprints_update_time += 3600
-
-    else:
-        return  # too early
 
     log.info("Updating fingerprints")
     try:
         dns_fp, http_fp = db.fetch_fingerprints()
         fingerprints = prepare_fingerprints(dns_fp, http_fp)
-    except Exception as e:
-        log.error(f"Uncaught exception {e}")
+    except Exception:
+        # Without a retry a worker that failed to load them would score
+        # measurements without fingerprints until the next refresh
+        log.error("Failed to update fingerprints", exc_info=True)
+        metrics.incr("fingerprints_update_failed")
+        fingerprints_update_time = int(now) + FINGERPRINTS_RETRY_SECONDS
+        return
+
+    fingerprints_loaded = True
+    fingerprints_update_time = int(now) + FINGERPRINTS_REFRESH_SECONDS + delta
 
 
 def main():

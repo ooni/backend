@@ -4,16 +4,16 @@ from freezegun import freeze_time
 from clickhouse_driver import Client as Clickhouse
 from oonimeasurements.common.anonymous_credentials import VerificationStatus
 from oonimeasurements.common.clickhouse_utils import query_click_one_row
-from oonimeasurements.routers.v1.measurements import format_msmt_meta
+from oonimeasurements.routers.v1.measurements import (
+    _get_measurement_outcome,
+    format_msmt_meta,
+)
 import oonimeasurements.routers.v1.measurements as measurements
 from sqlalchemy import sql
-from .conftest import THIS_DIR
+from urllib.parse import urlparse, parse_qs
+from .utils import fake_get_bucket_url, getj, make_fastpath_row
 
 route = "api/v1/measurements"
-
-
-def fake_get_bucket_url(bucket_name):
-    return f"file://{THIS_DIR}/fixtures/"
 
 
 def normalize_probe_asn(probe_asn):
@@ -50,31 +50,31 @@ def test_list_measurements(client):
 @freeze_time("2024-01-30T00:00:00Z")
 def test_list_measurements_verification_status(client, db):
     """List API verification_status must match fastpath.is_verified codes."""
-    ch = Clickhouse.from_url(db)
     response = client.get(route, params={"limit": 50})
     assert response.status_code == 200
 
     results = response.json()["results"]
     assert results
 
-    for result in results:
-        uid = result["measurement_uid"]
-        assert "verification_status" in result
-        row = query_click_one_row(
-            ch,
-            sql.text(
-                "SELECT is_verified FROM fastpath "
-                "WHERE measurement_uid = :uid LIMIT 1"
-            ),
-            {"uid": uid},
-        )
-        assert row, f"no fastpath row for {uid}"
-        is_verified = row["is_verified"]
-        expected = VerificationStatus.from_code(is_verified).value
-        assert result["verification_status"] == expected, (
-            f"{uid}: is_verified={is_verified} expected {expected}, "
-            f"got {result['verification_status']}"
-        )
+    with Clickhouse.from_url(db) as ch:
+        for result in results:
+            uid = result["measurement_uid"]
+            assert "verification_status" in result
+            row = query_click_one_row(
+                ch,
+                sql.text(
+                    "SELECT is_verified FROM fastpath "
+                    "WHERE measurement_uid = :uid LIMIT 1"
+                ),
+                {"uid": uid},
+            )
+            assert row, f"no fastpath row for {uid}"
+            is_verified = row["is_verified"]
+            expected = VerificationStatus.from_code(is_verified).value
+            assert result["verification_status"] == expected, (
+                f"{uid}: is_verified={is_verified} expected {expected}, "
+                f"got {result['verification_status']}"
+            )
 
 @freeze_time("2024-03-01T00:00:00Z")
 def test_list_measurements_with_since_and_until(client):
@@ -190,29 +190,28 @@ def test_list_measurements_with_multiple_values_to_filters_not_in_the_result(cli
 
 
 def test_failure_format(db):
-    ch = Clickhouse.from_url(db)
-
-    msm = (
-        query_click_one_row(
-            ch,
-            "SELECT * FROM fastpath WHERE test_name = 'web_connectivity' LIMIT 1",
-            {},
+    with Clickhouse.from_url(db) as ch:
+        msm = (
+            query_click_one_row(
+                ch,
+                "SELECT * FROM fastpath WHERE test_name = 'web_connectivity' LIMIT 1",
+                {},
+            )
+            or {}
         )
-        or {}
-    )
-    uid = msm["measurement_uid"]
+        uid = msm["measurement_uid"]
 
-    q = """
-    SELECT * FROM fastpath
-        LEFT OUTER JOIN citizenlab ON citizenlab.url = fastpath.input
-        WHERE measurement_uid = :uid
-        LIMIT 1
-    """
-    query_params = dict(uid=uid)
-    row = query_click_one_row(ch, sql.text(q), query_params, query_prio=3) or {}
+        q = """
+        SELECT * FROM fastpath
+            LEFT OUTER JOIN citizenlab ON citizenlab.url = fastpath.input
+            WHERE measurement_uid = :uid
+            LIMIT 1
+        """
+        query_params = dict(uid=uid)
+        row = query_click_one_row(ch, sql.text(q), query_params, query_prio=3) or {}
 
     # Validation shouldn't crash
-    format_msmt_meta(row)
+    format_msmt_meta(row, _get_measurement_outcome(ch, row))
 
 
 def test_raw_measurement_args_optional(client, monkeypatch, maybe_download_fixtures):
@@ -238,6 +237,26 @@ def test_raw_measurement_args_optional(client, monkeypatch, maybe_download_fixtu
     assert resp.status_code == 400, resp.status_code
 
 
+def test_get_measurement_download_optional(client, monkeypatch, maybe_download_fixtures):
+    """
+    /api/v1/measurement/{uid} returns the measurement without download, and
+    as an attachment with download=true
+    """
+    monkeypatch.setattr(measurements, "get_bucket_url", fake_get_bucket_url)
+
+    # Taken from fixtures
+    uid = "20250709075147.833477_US_webconnectivity_8f0e0b49950f2592"
+    rid = "20250709T074913Z_webconnectivity_US_10796_n1_XDgk16bsGyJbx6Jl"
+    resp = client.get(f"/api/v1/measurement/{uid}")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["report_id"] == rid
+    assert "content-disposition" not in resp.headers
+
+    resp = client.get(f"/api/v1/measurement/{uid}", params={"download": "true"})
+    assert resp.status_code == 200, resp.text
+    assert uid in resp.headers["content-disposition"]
+
+
 def test_raw_measurement_returns_json(client, monkeypatch, maybe_download_fixtures):
     """
     Test that raw_measurements returns json instead of a string
@@ -260,33 +279,23 @@ def test_raw_measurement_returns_json(client, monkeypatch, maybe_download_fixtur
     assert j == {}, j
 
 
-def test_measurements_order_by_test_start_time_forbidden(client):
-    """
-    Tests that the `test_start_time` is NOT a valid order by field in oonimeasurements
-    """
-
-    resp = client.get("/api/v1/measurements", params={"order_by": "test_start_time"})
-
-    assert resp.status_code != 200, f"Unexpected code: {resp.status_code}"
-
-
 @freeze_time(FROZEN_TIME)
-def test_measurements_order_by_invalid_value_422(client):
+@pytest.mark.parametrize(
+    "order_by", ["measurement_start_time", "test_start_time", "probe_cc", "nonexistent"]
+)
+def test_measurements_order_by_ignored(client, order_by):
     """
-    Tests that invalid `order_by` values return 422 status code,
-    and valid `order_by` values return 200 status code
+    order_by is accepted for compatibility but ignored, results are always
+    sorted by measurement_start_time
     """
-    invalid_values = ["probe_cc", "probe_asn", "test_start_time", "nonexistent"]
+    j = getj(client, route, params={"order_by": order_by})
+    assert len(j["results"]) > 1, "Not enough results"
 
-    for invalid_value in invalid_values:
-        resp = client.get("/api/v1/measurements", params={"order_by": invalid_value})
-        assert resp.status_code == 422, f"Expected 422, got {resp.status_code}. Response: {resp.json()}"
-
-    valid_values = ["measurement_start_time"]
-
-    for valid_value in valid_values:
-        resp = client.get("/api/v1/measurements", params={"order_by": valid_value})
-        assert resp.status_code == 200, f"Expected 200, got {resp.status_code}. Response: {resp.json()}"
+    d = get_time(j["results"][0])
+    for row in j["results"][1:]:
+        next_d = get_time(row)
+        assert next_d <= d, "Results should be sorted by measurement_start_time"
+        d = next_d
 
 
 def test_measurements_limit_hard_capped(client):
@@ -389,7 +398,19 @@ def test_get_measurement_meta_basic(client):
         "test_name": "web_connectivity",
         "test_start_time": "2025-07-09T00:43:40Z",
         "category_code": "",
-        "verification_status" : "unverified"
+        "verification_status" : "unverified",
+        "analysis": {
+            "outcome": "anomaly",
+            "fastpath_analysis": {
+                "anomaly": True,
+                "confirmed": False,
+                "failure": False,
+                "blocking_type": ["http-failure"],
+            },
+            "final_analysis": None,
+            "analysis_ready": False,
+            "analysis_supported": True,
+        },
     }
 
     # You can also query by measurment uid
@@ -430,7 +451,20 @@ def test_get_measurement_meta_input_none_from_fp(client):
         "scores": '{"blocking_general":0.0,"blocking_global":0.0,"blocking_country":0.0,"blocking_isp":0.0,"blocking_local":0.0}',
         "test_name": "http_invalid_request_line",
         "test_start_time": "2021-07-09T00:00:16Z",
-        "verification_status" : "unverified"
+        "verification_status" : "unverified",
+        "analysis": {
+            "outcome": "ok",
+            "fastpath_analysis": {
+                "anomaly": False,
+                "confirmed": False,
+                "failure": False,
+                "blocking_type": [],
+            },
+            "final_analysis": None,
+            # http_invalid_request_line has no delayed analysis
+            "analysis_ready": True,
+            "analysis_supported": False,
+        },
     }
 
 
@@ -459,7 +493,19 @@ def test_get_measurement_meta_full(client, monkeypatch):
         "test_name": "web_connectivity",
         "test_start_time": "2025-07-09T00:43:40Z",
         "category_code": "",
-        "verification_status" : "unverified"
+        "verification_status" : "unverified",
+        "analysis": {
+            "outcome": "anomaly",
+            "fastpath_analysis": {
+                "anomaly": True,
+                "confirmed": False,
+                "failure": False,
+                "blocking_type": ["http-failure"],
+            },
+            "final_analysis": None,
+            "analysis_ready": False,
+            "analysis_supported": True,
+        },
     }
     assert raw_msm
 
@@ -508,3 +554,413 @@ def test_measurements_date_range_6_months_limit(client):
     # Range within 6 months should return 200
     resp = client.get("/api/v1/measurements", params={"since": "2024-01-01", "until": "2024-04-01"})
     assert resp.status_code == 200, f"Unexpected status code: {resp.status_code}. Response: {resp.json()}"
+
+
+@pytest.fixture
+def torsf_fastpath_rows(db):
+    """Inserts torsf rows, deleted on teardown. Not through insert_fastpath:
+    it deletes by test_name, and the fixtures have torsf measurements too."""
+
+    def row(i, cc, day, anomaly="f", failure="f"):
+        return {
+            "measurement_uid": f"201903{day:02d}120000.00000{i}_{cc}_torsf_torsfstats",
+            "report_id": f"201903{day:02d}T120000Z_torsf_{cc}_64500_n1_torsfstats{i}",
+            "probe_cc": cc,
+            "probe_asn": 64500,
+            "test_name": "torsf",
+            "measurement_start_time": datetime(2019, 3, day, 12, i),
+            "anomaly": anomaly,
+            "confirmed": "f",
+            "msm_failure": failure,
+        }
+
+    rows = [
+        row(0, "IT", 1),
+        row(1, "IT", 1, anomaly="t"),
+        row(2, "IT", 1, failure="t"),
+        row(3, "DE", 2),
+    ]
+    with Clickhouse.from_url(db) as click:
+        click.execute(f"INSERT INTO fastpath ({','.join(rows[0])}) VALUES", rows)
+        yield
+        click.execute(
+            "ALTER TABLE fastpath DELETE WHERE measurement_uid LIKE '%%_torsf_torsfstats' SETTINGS mutations_sync = 1"
+        )
+
+
+def test_torsf_stats_filter_by_probe_cc(client, torsf_fastpath_rows):
+    params = {"probe_cc": "IT", "since": "2019-02-28", "until": "2019-03-03"}
+    assert getj(client, "/api/v1/torsf_stats", params=params) == {
+        "v": 0,
+        "result": [
+            {
+                "anomaly_count": 1,
+                "anomaly_rate": 1 / 3,
+                "confirmed_count": 0,
+                "failure_count": 1,
+                "measurement_count": 3,
+                "measurement_start_day": "2019-03-01",
+                "probe_cc": "IT",
+            }
+        ],
+    }
+
+
+def test_torsf_stats_group_by_probe_cc(client, torsf_fastpath_rows):
+    params = {"since": "2019-02-28", "until": "2019-03-03"}
+    result = getj(client, "/api/v1/torsf_stats", params=params)["result"]
+    assert [(r["measurement_start_day"], r["probe_cc"], r["measurement_count"]) for r in result] == [
+        ("2019-03-01", "IT", 3),
+        ("2019-03-02", "DE", 1),
+    ]
+
+def test_list_measurements_pagination_no_duplicates(client, insert_fastpath):
+    """
+    Inserting a new measurement between page requests should not cause
+    measurements to be repeated in the next page.
+    """
+    test_name = "pagination_test"
+    now = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
+
+    # 1. Add 20 measurements
+    rows = [
+        make_fastpath_row(test_name, f"{i:04d}", now - timedelta(minutes=i + 1))
+        for i in range(20)
+    ]
+    insert_fastpath(rows)
+
+    # 2. Request first page
+    j = getj(client, route, params={"test_name": test_name, "limit": 10})
+    first_page = [r["measurement_uid"] for r in j["results"]]
+    assert len(first_page) == 10
+    next_url = j["metadata"]["next_url"]
+    assert next_url is not None
+    assert 'cont' in next_url, 'Continuation token should be default option'
+
+    # 3. Add a new measurement
+    insert_fastpath([make_fastpath_row(test_name, "0020", now)])
+
+    # 4. Request next page using next_url
+    parsed = urlparse(next_url)
+    j = getj(client, f"{parsed.path}?{parsed.query}")
+    second_page = [r["measurement_uid"] for r in j["results"]]
+
+    all_uids = first_page + second_page
+    assert len(all_uids) == len(set(all_uids)), "Duplicated measurements across pages"
+
+
+def test_list_measurements_cont_wins_over_offset(client, insert_fastpath):
+    """
+    When both offset and cont are provided, cursor-based pagination is used
+    and offset is ignored.
+    """
+    test_name = "pagination_test"
+    now = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
+    insert_fastpath([
+        make_fastpath_row(test_name, f"{i:04d}", now - timedelta(minutes=i + 1))
+        for i in range(20)
+    ])
+
+    params = {"test_name": test_name, "limit": 10}
+
+    # Get a valid cont token from the first page
+    next_url = getj(client, route, params=params)["metadata"]["next_url"]
+    cont = parse_qs(urlparse(next_url).query)["cont"][0]
+
+    # Expected result using only cont
+    j = getj(client, route, params={**params, "cont": cont})
+    expected = [r["measurement_uid"] for r in j["results"]]
+    assert len(expected) == 10
+
+    # Using both offset and cont should give the same result as cont only
+    j = getj(client, route, params={**params, "offset": 5, "cont": cont})
+    got = [r["measurement_uid"] for r in j["results"]]
+    assert got == expected
+
+    # next_url should keep using cont
+    next_qs = parse_qs(urlparse(j["metadata"]["next_url"]).query)
+    assert "cont" in next_qs
+    assert "offset" not in next_qs
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_measurements_pagination_ordering(client, insert_fastpath, order):
+    """
+    Paginating with cont should return all measurements exactly once, sorted
+    by (measurement_start_time, measurement_uid), including ties on
+    measurement_start_time across page boundaries.
+    """
+    test_name = "pagination_test"
+    now = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
+
+    # 4 timestamps with 3 measurements each, so pages of 2 split tie groups.
+    # uid suffixes are not in insertion order so the uid tiebreaker matters
+    rows = [
+        make_fastpath_row(test_name, f"{t}_{suffix}", now - timedelta(minutes=t + 1))
+        for t in range(4)
+        for suffix in ["c3", "a1", "b2"]
+    ]
+    insert_fastpath(rows)
+
+    expected = [
+        r["measurement_uid"]
+        for r in sorted(
+            rows,
+            key=lambda r: (r["measurement_start_time"], r["measurement_uid"]),
+            reverse=order == "desc",
+        )
+    ]
+
+    got = []
+    j = getj(client, route, params={"test_name": test_name, "limit": 2, "order": order})
+    got += [r["measurement_uid"] for r in j["results"]]
+    while j["metadata"]["next_url"] is not None:
+        assert len(got) <= len(rows), "Pagination is not terminating"
+        parsed = urlparse(j["metadata"]["next_url"])
+        j = getj(client, f"{parsed.path}?{parsed.query}")
+        got += [r["measurement_uid"] for r in j["results"]]
+
+    assert got == expected
+
+
+def test_list_measurements_limit_zero(client):
+    """
+    limit=0 is NOT a valid value, it should return 422
+    """
+    getj(client, route, params={"limit": 0}, expected_status=422)
+
+
+@pytest.mark.parametrize(
+    "cont",
+    [
+        "",
+        "nodash",
+        "notadate-20260101000000.000000_XY_webconnectivity_0000",
+        "2026-01-01-20260101000000.000000_XY_webconnectivity_0000",
+        "20260101000000-20260101000000.000000_XY_webconnectivity_0000-extra",
+    ],
+)
+def test_list_measurements_invalid_cont(client, cont):
+    resp = client.get(route, params={"cont": cont})
+    assert resp.status_code == 400, resp.json()
+
+
+def test_cont_token_roundtrip():
+    msm = measurements.Measurement(
+        measurement_url="",
+        measurement_start_time=datetime(2026, 9, 24, 10, 37, 49),
+        measurement_uid="20260924103750.562725_VE_webconnectivity_239aa1cf9dda27a7",
+    )
+    start_time, uid = measurements._parse_cont(measurements._make_cont(msm))
+    assert start_time == msm.measurement_start_time
+    assert uid == msm.measurement_uid
+
+
+
+@pytest.mark.parametrize(
+    "n_rows, limit, expected_pages",
+    [
+        # Exact multiple of limit: the last full page still has a next_url,
+        # following it returns an empty page
+        (10, 5, [5, 5, 0]),
+        # Less rows than limit: no next_url
+        (3, 5, [3]),
+    ],
+)
+def test_list_measurements_pagination_end(client, insert_fastpath, n_rows, limit, expected_pages):
+    test_name = "pagination_test"
+    now = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
+    insert_fastpath([
+        make_fastpath_row(test_name, f"{i:04d}", now - timedelta(minutes=i + 1))
+        for i in range(n_rows)
+    ])
+
+    pages = []
+    j = getj(client, route, params={"test_name": test_name, "limit": limit})
+    pages.append(len(j["results"]))
+    while j["metadata"]["next_url"] is not None:
+        assert len(pages) <= len(expected_pages), "Pagination is not terminating"
+        parsed = urlparse(j["metadata"]["next_url"])
+        j = getj(client, f"{parsed.path}?{parsed.query}")
+        pages.append(len(j["results"]))
+
+    assert pages == expected_pages
+
+
+def test_list_measurements_pagination_late_arrivals(client, insert_fastpath):
+    """
+    This test documents a limitation of cursor based pagination:
+
+    Measurements inserted after a page was read are only returned if they sort
+    after the cursor
+
+    Measurements that sort before the cursor are never returned.
+    """
+    test_name = "pagination_test"
+    now = datetime.now(timezone.utc).replace(microsecond=0, tzinfo=None)
+
+    rows = [
+        make_fastpath_row(test_name, f"{i:04d}", now - timedelta(minutes=i + 1))
+        for i in range(20)
+    ]
+    insert_fastpath(rows)
+
+    # First page (desc): the 10 newest measurements, the cursor points to
+    # the measurement started 10 minutes ago
+    j = getj(client, route, params={"test_name": test_name, "limit": 10})
+    got = [r["measurement_uid"] for r in j["results"]]
+    assert got == [r["measurement_uid"] for r in rows[:10]]
+
+    # Late arrivals: received now, but started in the past.
+    # - behind: sorts before the cursor, within the already-read page
+    # - ahead: sorts after the cursor, within the pages not read yet
+    behind = make_fastpath_row(test_name, "behind", now - timedelta(minutes=5, seconds=30), now)
+    ahead = make_fastpath_row(test_name, "ahead", now - timedelta(minutes=15, seconds=30), now)
+    insert_fastpath([behind, ahead])
+
+    while j["metadata"]["next_url"] is not None:
+        assert len(got) <= len(rows) + 2, "Pagination is not terminating"
+        parsed = urlparse(j["metadata"]["next_url"])
+        j = getj(client, f"{parsed.path}?{parsed.query}")
+        got += [r["measurement_uid"] for r in j["results"]]
+
+    assert len(got) == len(set(got)), "Duplicated measurements across pages"
+    assert ahead["measurement_uid"] in got
+    assert behind["measurement_uid"] not in got
+    assert set(r["measurement_uid"] for r in rows) <= set(got)
+
+
+def test_list_measurements_pagination_pins_default_window(client, insert_fastpath):
+    """
+    When since/until are not provided, the default window is computed at
+    request time. next_url should pin it so that it doesn't shift between
+    pages, eg. when paginating across midnight UTC.
+    """
+    test_name = "pagination_test"
+    # Default window at 2026-01-10T23:59 is (2025-12-12, 2026-01-11]
+    newest = [
+        make_fastpath_row(test_name, f"new_{i}", datetime(2026, 1, 10, 12, i))
+        for i in range(5)
+    ]
+    # In the oldest day of the window, would be dropped if the window shifts
+    oldest = [
+        make_fastpath_row(test_name, f"old_{i}", datetime(2025, 12, 12, 12, i))
+        for i in range(5)
+    ]
+    insert_fastpath(newest + oldest)
+
+    with freeze_time("2026-01-10T23:59:00Z"):
+        j = getj(client, route, params={"test_name": test_name, "limit": 5})
+    got = [r["measurement_uid"] for r in j["results"]]
+    next_qs = parse_qs(urlparse(j["metadata"]["next_url"]).query)
+    assert "since" in next_qs and "until" in next_qs
+
+    # Next page after midnight: the default window would now start on 2025-12-13
+    with freeze_time("2026-01-11T00:01:00Z"):
+        parsed = urlparse(j["metadata"]["next_url"])
+        j = getj(client, f"{parsed.path}?{parsed.query}")
+    got += [r["measurement_uid"] for r in j["results"]]
+
+    assert set(got) == set(r["measurement_uid"] for r in newest + oldest)
+
+
+def test_get_measurement_meta_outcome_from_analysis(client):
+    # From fixtures: fastpath has no anomaly, the analysis says the website was down
+    uid = "20261102235954.625052_IT_webconnectivity_8f3c70c1d4c17f8e"
+    j = getj(client, "/api/v1/measurement_meta", params={"measurement_uid": uid})
+
+    assert j["anomaly"] is False
+    assert j["analysis"]["outcome"] == "down"
+    assert j["analysis"]["analysis_ready"] is True
+
+    details = j["analysis"]["final_analysis"]
+    # dns blocked is 0.1, below the blocked threshold
+    assert details["blocking_type"] == []
+    assert details["dns"] == {
+        "blocked": pytest.approx(0.1),
+        "down": pytest.approx(0.9),
+        "ok": 0.0,
+        "top_failure": "android_dns_cache_no_data",
+        "top_rule_id": "dns_system_failure_ctrl_also_failing",
+    }
+    assert details["tls"] == {
+        "blocked": 0.0,
+        "down": 0.0,
+        "ok": 0.0,
+        "top_failure": None,
+        "top_rule_id": "no_tls_data",
+    }
+
+
+@pytest.mark.parametrize(
+    "uid, outcome",
+    [
+        ("20261102235959.421505_IT_webconnectivity_ffc43f72327e9e92", "ok"),
+        ("20261102230525.945442_IT_webconnectivity_304a9635f7c75acc", "anomaly"),
+        # fastpath confirmed wins over the final analysis anomaly
+        ("20261102235959.049245_IT_webconnectivity_f56830cb94c52473", "confirmed"),
+        # fastpath says failed, the final analysis says ok
+        ("20261102230555.630901_IT_webconnectivity_6f4be9d2e144d85b", "ok"),
+        ("20261102235954.625052_IT_webconnectivity_8f3c70c1d4c17f8e", "down"),
+        # dns blocked 0.5 is not above the threshold, down wins
+        ("20261102230217.292736_VE_webconnectivity_44e6f996ae10a97d", "down"),
+    ],
+)
+def test_get_measurement_meta_outcomes(client, uid, outcome):
+    j = getj(client, "/api/v1/measurement_meta", params={"measurement_uid": uid})
+    assert j["analysis"]["outcome"] == outcome
+    assert j["analysis"]["analysis_ready"] is True
+    assert j["analysis"]["final_analysis"] is not None
+
+
+@pytest.mark.parametrize(
+    "anomaly, confirmed, msm_failure, outcome",
+    [
+        ("f", "f", "f", "ok"),
+        ("t", "f", "f", "anomaly"),
+        ("t", "t", "f", "confirmed"),
+        ("t", "f", "t", "failed"),
+        ("t", "t", "t", "confirmed"),
+    ],
+)
+def test_get_measurement_outcome_fastpath_only(db, anomaly, confirmed, msm_failure, outcome):
+    # An analysed test with no analysis row yet: the outcome comes from fastpath
+    row = make_fastpath_row("web_connectivity", "noanalysis", datetime(2026, 11, 2))
+    row.update(anomaly=anomaly, confirmed=confirmed, msm_failure=msm_failure, blocking_type="")
+
+    res = _get_measurement_outcome(Clickhouse.from_url(db), row)
+
+    assert res.outcome == outcome
+    assert res.fastpath_analysis.anomaly == (anomaly == "t")
+    assert res.fastpath_analysis.confirmed == (confirmed == "t")
+    assert res.fastpath_analysis.failure == (msm_failure == "t")
+    assert res.final_analysis is None
+    assert res.analysis_ready is False
+
+
+@pytest.mark.parametrize("include_outcome", [False, True])
+def test_format_msmt_meta_outcome(db, include_outcome):
+    # The outcome requires an extra query, it's only included when given
+    ch = Clickhouse.from_url(db)
+    uid = "20210709005529.664022_MY_webconnectivity_68e5bea1060d1874"
+    row = measurements._get_fastpath_row(ch, measurement_uid=uid)
+    outcome = _get_measurement_outcome(ch, row) if include_outcome else None
+
+    meta = format_msmt_meta(row, outcome)
+
+    assert meta.measurement_uid == uid
+    assert (meta.analysis is not None) == include_outcome
+
+
+def test_get_measurement_observations(client):
+    uid = "20241101233410.169530_DE_webconnectivity_2eb2a331c9ce0630"
+    results = getj(client, f"/api/v1/observations/{uid}")["results"]
+    assert len(results) > 0
+    assert all(row["measurement_uid"] == uid for row in results)
+
+def test_get_measurement_observations_not_found(client):
+    getj(
+        client,
+        "/api/v1/observations/20241101233410.169530_XX_nonexistent",
+        expected_status=404,
+    )
