@@ -1,6 +1,6 @@
 services:
   clickhouse:
-    image: "clickhouse/clickhouse-server"
+    image: "clickhouse/clickhouse-server:25.3.14.14"
     ports:
       - "9000"
     volumes:
