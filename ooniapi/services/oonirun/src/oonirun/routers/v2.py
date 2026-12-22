@@ -27,7 +27,6 @@ from ..common.auth import (
 )
 from ..common.prio import generate_test_list
 from ..common.dependencies import ClickhouseDep, PostgresDep
-from uuid import uuid4
 
 
 log = logging.getLogger(__name__)
@@ -671,10 +670,6 @@ def get_oonirun_link_engine_descriptor(
     assert isinstance(revision, int)
 
     nettests, date_created = get_nettests(res, revision)
-
-    # tlsmiddlebox not yet available for ios
-    if platform == 'ios':
-        nettests = [nt for nt in nettests if nt.test_name != 'tlsmiddlebox']
 
     for nt in nettests:
         populate_dynamic_lists(nt, meta, clickhouse)

@@ -4,7 +4,10 @@ from freezegun import freeze_time
 from clickhouse_driver import Client as Clickhouse
 from oonimeasurements.common.anonymous_credentials import VerificationStatus
 from oonimeasurements.common.clickhouse_utils import query_click_one_row
-from oonimeasurements.routers.v1.measurements import format_msmt_meta
+from oonimeasurements.routers.v1.measurements import (
+    _get_measurement_outcome,
+    format_msmt_meta,
+)
 import oonimeasurements.routers.v1.measurements as measurements
 from sqlalchemy import sql
 from urllib.parse import urlparse, parse_qs
@@ -47,31 +50,31 @@ def test_list_measurements(client):
 @freeze_time("2024-01-30T00:00:00Z")
 def test_list_measurements_verification_status(client, db):
     """List API verification_status must match fastpath.is_verified codes."""
-    ch = Clickhouse.from_url(db)
     response = client.get(route, params={"limit": 50})
     assert response.status_code == 200
 
     results = response.json()["results"]
     assert results
 
-    for result in results:
-        uid = result["measurement_uid"]
-        assert "verification_status" in result
-        row = query_click_one_row(
-            ch,
-            sql.text(
-                "SELECT is_verified FROM fastpath "
-                "WHERE measurement_uid = :uid LIMIT 1"
-            ),
-            {"uid": uid},
-        )
-        assert row, f"no fastpath row for {uid}"
-        is_verified = row["is_verified"]
-        expected = VerificationStatus.from_code(is_verified).value
-        assert result["verification_status"] == expected, (
-            f"{uid}: is_verified={is_verified} expected {expected}, "
-            f"got {result['verification_status']}"
-        )
+    with Clickhouse.from_url(db) as ch:
+        for result in results:
+            uid = result["measurement_uid"]
+            assert "verification_status" in result
+            row = query_click_one_row(
+                ch,
+                sql.text(
+                    "SELECT is_verified FROM fastpath "
+                    "WHERE measurement_uid = :uid LIMIT 1"
+                ),
+                {"uid": uid},
+            )
+            assert row, f"no fastpath row for {uid}"
+            is_verified = row["is_verified"]
+            expected = VerificationStatus.from_code(is_verified).value
+            assert result["verification_status"] == expected, (
+                f"{uid}: is_verified={is_verified} expected {expected}, "
+                f"got {result['verification_status']}"
+            )
 
 @freeze_time("2024-03-01T00:00:00Z")
 def test_list_measurements_with_since_and_until(client):
@@ -187,29 +190,28 @@ def test_list_measurements_with_multiple_values_to_filters_not_in_the_result(cli
 
 
 def test_failure_format(db):
-    ch = Clickhouse.from_url(db)
-
-    msm = (
-        query_click_one_row(
-            ch,
-            "SELECT * FROM fastpath WHERE test_name = 'web_connectivity' LIMIT 1",
-            {},
+    with Clickhouse.from_url(db) as ch:
+        msm = (
+            query_click_one_row(
+                ch,
+                "SELECT * FROM fastpath WHERE test_name = 'web_connectivity' LIMIT 1",
+                {},
+            )
+            or {}
         )
-        or {}
-    )
-    uid = msm["measurement_uid"]
+        uid = msm["measurement_uid"]
 
-    q = """
-    SELECT * FROM fastpath
-        LEFT OUTER JOIN citizenlab ON citizenlab.url = fastpath.input
-        WHERE measurement_uid = :uid
-        LIMIT 1
-    """
-    query_params = dict(uid=uid)
-    row = query_click_one_row(ch, sql.text(q), query_params, query_prio=3) or {}
+        q = """
+        SELECT * FROM fastpath
+            LEFT OUTER JOIN citizenlab ON citizenlab.url = fastpath.input
+            WHERE measurement_uid = :uid
+            LIMIT 1
+        """
+        query_params = dict(uid=uid)
+        row = query_click_one_row(ch, sql.text(q), query_params, query_prio=3) or {}
 
     # Validation shouldn't crash
-    format_msmt_meta(row)
+    format_msmt_meta(row, _get_measurement_outcome(ch, row))
 
 
 def test_raw_measurement_args_optional(client, monkeypatch, maybe_download_fixtures):
@@ -396,7 +398,19 @@ def test_get_measurement_meta_basic(client):
         "test_name": "web_connectivity",
         "test_start_time": "2025-07-09T00:43:40Z",
         "category_code": "",
-        "verification_status" : "unverified"
+        "verification_status" : "unverified",
+        "analysis": {
+            "outcome": "anomaly",
+            "fastpath_analysis": {
+                "anomaly": True,
+                "confirmed": False,
+                "failure": False,
+                "blocking_type": ["http-failure"],
+            },
+            "final_analysis": None,
+            "analysis_ready": False,
+            "analysis_supported": True,
+        },
     }
 
     # You can also query by measurment uid
@@ -437,7 +451,20 @@ def test_get_measurement_meta_input_none_from_fp(client):
         "scores": '{"blocking_general":0.0,"blocking_global":0.0,"blocking_country":0.0,"blocking_isp":0.0,"blocking_local":0.0}',
         "test_name": "http_invalid_request_line",
         "test_start_time": "2021-07-09T00:00:16Z",
-        "verification_status" : "unverified"
+        "verification_status" : "unverified",
+        "analysis": {
+            "outcome": "ok",
+            "fastpath_analysis": {
+                "anomaly": False,
+                "confirmed": False,
+                "failure": False,
+                "blocking_type": [],
+            },
+            "final_analysis": None,
+            # http_invalid_request_line has no delayed analysis
+            "analysis_ready": True,
+            "analysis_supported": False,
+        },
     }
 
 
@@ -466,7 +493,19 @@ def test_get_measurement_meta_full(client, monkeypatch):
         "test_name": "web_connectivity",
         "test_start_time": "2025-07-09T00:43:40Z",
         "category_code": "",
-        "verification_status" : "unverified"
+        "verification_status" : "unverified",
+        "analysis": {
+            "outcome": "anomaly",
+            "fastpath_analysis": {
+                "anomaly": True,
+                "confirmed": False,
+                "failure": False,
+                "blocking_type": ["http-failure"],
+            },
+            "final_analysis": None,
+            "analysis_ready": False,
+            "analysis_supported": True,
+        },
     }
     assert raw_msm
 
@@ -516,6 +555,64 @@ def test_measurements_date_range_6_months_limit(client):
     resp = client.get("/api/v1/measurements", params={"since": "2024-01-01", "until": "2024-04-01"})
     assert resp.status_code == 200, f"Unexpected status code: {resp.status_code}. Response: {resp.json()}"
 
+
+@pytest.fixture
+def torsf_fastpath_rows(db):
+    """Inserts torsf rows, deleted on teardown. Not through insert_fastpath:
+    it deletes by test_name, and the fixtures have torsf measurements too."""
+
+    def row(i, cc, day, anomaly="f", failure="f"):
+        return {
+            "measurement_uid": f"201903{day:02d}120000.00000{i}_{cc}_torsf_torsfstats",
+            "report_id": f"201903{day:02d}T120000Z_torsf_{cc}_64500_n1_torsfstats{i}",
+            "probe_cc": cc,
+            "probe_asn": 64500,
+            "test_name": "torsf",
+            "measurement_start_time": datetime(2019, 3, day, 12, i),
+            "anomaly": anomaly,
+            "confirmed": "f",
+            "msm_failure": failure,
+        }
+
+    rows = [
+        row(0, "IT", 1),
+        row(1, "IT", 1, anomaly="t"),
+        row(2, "IT", 1, failure="t"),
+        row(3, "DE", 2),
+    ]
+    with Clickhouse.from_url(db) as click:
+        click.execute(f"INSERT INTO fastpath ({','.join(rows[0])}) VALUES", rows)
+        yield
+        click.execute(
+            "ALTER TABLE fastpath DELETE WHERE measurement_uid LIKE '%%_torsf_torsfstats' SETTINGS mutations_sync = 1"
+        )
+
+
+def test_torsf_stats_filter_by_probe_cc(client, torsf_fastpath_rows):
+    params = {"probe_cc": "IT", "since": "2019-02-28", "until": "2019-03-03"}
+    assert getj(client, "/api/v1/torsf_stats", params=params) == {
+        "v": 0,
+        "result": [
+            {
+                "anomaly_count": 1,
+                "anomaly_rate": 1 / 3,
+                "confirmed_count": 0,
+                "failure_count": 1,
+                "measurement_count": 3,
+                "measurement_start_day": "2019-03-01",
+                "probe_cc": "IT",
+            }
+        ],
+    }
+
+
+def test_torsf_stats_group_by_probe_cc(client, torsf_fastpath_rows):
+    params = {"since": "2019-02-28", "until": "2019-03-03"}
+    result = getj(client, "/api/v1/torsf_stats", params=params)["result"]
+    assert [(r["measurement_start_day"], r["probe_cc"], r["measurement_count"]) for r in result] == [
+        ("2019-03-01", "IT", 3),
+        ("2019-03-02", "DE", 1),
+    ]
 
 def test_list_measurements_pagination_no_duplicates(client, insert_fastpath):
     """
@@ -765,3 +862,105 @@ def test_list_measurements_pagination_pins_default_window(client, insert_fastpat
     got += [r["measurement_uid"] for r in j["results"]]
 
     assert set(got) == set(r["measurement_uid"] for r in newest + oldest)
+
+
+def test_get_measurement_meta_outcome_from_analysis(client):
+    # From fixtures: fastpath has no anomaly, the analysis says the website was down
+    uid = "20261102235954.625052_IT_webconnectivity_8f3c70c1d4c17f8e"
+    j = getj(client, "/api/v1/measurement_meta", params={"measurement_uid": uid})
+
+    assert j["anomaly"] is False
+    assert j["analysis"]["outcome"] == "down"
+    assert j["analysis"]["analysis_ready"] is True
+
+    details = j["analysis"]["final_analysis"]
+    # dns blocked is 0.1, below the blocked threshold
+    assert details["blocking_type"] == []
+    assert details["dns"] == {
+        "blocked": pytest.approx(0.1),
+        "down": pytest.approx(0.9),
+        "ok": 0.0,
+        "top_failure": "android_dns_cache_no_data",
+        "top_rule_id": "dns_system_failure_ctrl_also_failing",
+    }
+    assert details["tls"] == {
+        "blocked": 0.0,
+        "down": 0.0,
+        "ok": 0.0,
+        "top_failure": None,
+        "top_rule_id": "no_tls_data",
+    }
+
+
+@pytest.mark.parametrize(
+    "uid, outcome",
+    [
+        ("20261102235959.421505_IT_webconnectivity_ffc43f72327e9e92", "ok"),
+        ("20261102230525.945442_IT_webconnectivity_304a9635f7c75acc", "anomaly"),
+        # fastpath confirmed wins over the final analysis anomaly
+        ("20261102235959.049245_IT_webconnectivity_f56830cb94c52473", "confirmed"),
+        # fastpath says failed, the final analysis says ok
+        ("20261102230555.630901_IT_webconnectivity_6f4be9d2e144d85b", "ok"),
+        ("20261102235954.625052_IT_webconnectivity_8f3c70c1d4c17f8e", "down"),
+        # dns blocked 0.5 is not above the threshold, down wins
+        ("20261102230217.292736_VE_webconnectivity_44e6f996ae10a97d", "down"),
+    ],
+)
+def test_get_measurement_meta_outcomes(client, uid, outcome):
+    j = getj(client, "/api/v1/measurement_meta", params={"measurement_uid": uid})
+    assert j["analysis"]["outcome"] == outcome
+    assert j["analysis"]["analysis_ready"] is True
+    assert j["analysis"]["final_analysis"] is not None
+
+
+@pytest.mark.parametrize(
+    "anomaly, confirmed, msm_failure, outcome",
+    [
+        ("f", "f", "f", "ok"),
+        ("t", "f", "f", "anomaly"),
+        ("t", "t", "f", "confirmed"),
+        ("t", "f", "t", "failed"),
+        ("t", "t", "t", "confirmed"),
+    ],
+)
+def test_get_measurement_outcome_fastpath_only(db, anomaly, confirmed, msm_failure, outcome):
+    # An analysed test with no analysis row yet: the outcome comes from fastpath
+    row = make_fastpath_row("web_connectivity", "noanalysis", datetime(2026, 11, 2))
+    row.update(anomaly=anomaly, confirmed=confirmed, msm_failure=msm_failure, blocking_type="")
+
+    res = _get_measurement_outcome(Clickhouse.from_url(db), row)
+
+    assert res.outcome == outcome
+    assert res.fastpath_analysis.anomaly == (anomaly == "t")
+    assert res.fastpath_analysis.confirmed == (confirmed == "t")
+    assert res.fastpath_analysis.failure == (msm_failure == "t")
+    assert res.final_analysis is None
+    assert res.analysis_ready is False
+
+
+@pytest.mark.parametrize("include_outcome", [False, True])
+def test_format_msmt_meta_outcome(db, include_outcome):
+    # The outcome requires an extra query, it's only included when given
+    ch = Clickhouse.from_url(db)
+    uid = "20210709005529.664022_MY_webconnectivity_68e5bea1060d1874"
+    row = measurements._get_fastpath_row(ch, measurement_uid=uid)
+    outcome = _get_measurement_outcome(ch, row) if include_outcome else None
+
+    meta = format_msmt_meta(row, outcome)
+
+    assert meta.measurement_uid == uid
+    assert (meta.analysis is not None) == include_outcome
+
+
+def test_get_measurement_observations(client):
+    uid = "20241101233410.169530_DE_webconnectivity_2eb2a331c9ce0630"
+    results = getj(client, f"/api/v1/observations/{uid}")["results"]
+    assert len(results) > 0
+    assert all(row["measurement_uid"] == uid for row in results)
+
+def test_get_measurement_observations_not_found(client):
+    getj(
+        client,
+        "/api/v1/observations/20241101233410.169530_XX_nonexistent",
+        expected_status=404,
+    )
