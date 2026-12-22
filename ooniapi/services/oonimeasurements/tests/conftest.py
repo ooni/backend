@@ -1,5 +1,6 @@
 import logging
 import secrets
+import subprocess
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -19,6 +20,7 @@ from oonimeasurements.common.dependencies import get_settings
 from oonimeasurements.common.rate_limit_quotas import RateLimiterMiddleware
 from oonimeasurements.main import create_app, setup_router
 
+from . import devops_schema
 from .utils import get_postgresql_url
 
 THIS_DIR = Path(__file__).parent.resolve()
@@ -79,19 +81,40 @@ def is_clickhouse_running(url):
     time.sleep(2)
     try:
         with ClickhouseClient.from_url(url) as client:
-            client.execute("SELECT 1")
+            # Keeper answers, so ON CLUSTER DDL works
+            client.execute("SELECT 1 FROM system.zookeeper WHERE path = '/'")
         return True
     except Exception:
         return False
 
 
 @pytest.fixture(scope="session")
-def clickhouse_server(maybe_download_fixtures, docker_ip, docker_services):
+def clickhouse_server(
+    maybe_download_fixtures,
+    docker_ip,
+    docker_services,
+    docker_compose_command,
+    docker_compose_file,
+    docker_compose_project_name,
+):
+    """ClickHouse with production's schema and the fixtures' data"""
     port = docker_services.port_for("clickhouse", 9000)
     url = "clickhouse://test:test@{}:{}".format(docker_ip, port)
     docker_services.wait_until_responsive(
-        timeout=30.0, pause=1.0, check=lambda: is_clickhouse_running(url)
+        timeout=60.0, pause=1.0, check=lambda: is_clickhouse_running(url)
     )
+
+    def sh(script, stdin=None):
+        cmd = docker_compose_command.split() + [
+            "-f", docker_compose_file, "-p", docker_compose_project_name,
+            "exec", "-T", "clickhouse", "sh", "-c", script,
+        ]
+        subprocess.run(cmd, input=stdin, check=True, stdout=subprocess.DEVNULL)
+
+    client = "clickhouse-client --user test --password test --multiquery"
+    sh(client, stdin=devops_schema.schema_sql().encode())
+    # the data fixtures shared with other services; 01-scheme.sql is their schema
+    sh(f"for f in /initdb/0[2-9]*.sql; do {client} < $f; done && sh /initdb/init.sh")
     yield url
 
 
