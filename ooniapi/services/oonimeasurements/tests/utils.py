@@ -1,6 +1,11 @@
 from datetime import datetime
+from pathlib import Path
 from typing import Dict, Any
 import httpx
+
+
+def fake_get_bucket_url(bucket_name):
+    return f"file://{Path(__file__).parent.resolve()}/fixtures/"
 
 
 def getj(
@@ -32,3 +37,9 @@ def make_fastpath_row(
         "test_start_time": ts,
         "scores": "{}",
     }
+
+
+def get_postgresql_url(postgresql) -> str:
+    """Connection URL of the database from the `postgresql` fixture"""
+    info = postgresql.info
+    return f"postgresql://{info.user}:@{info.host}:{info.port}/{info.dbname}"
