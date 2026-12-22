@@ -30,6 +30,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ...common.anonymous_credentials import VerificationStatus
 from ...common.auth import create_jwt, decode_jwt, jwt
+from ...common.config import Settings
 from ...common.dependencies import ClickhouseDep
 from ...common.errors import AddressNotFoundError
 from ...common.prio import (
@@ -410,6 +411,9 @@ def check_in(
     # set webconnectivity_0.5 feature flag
     conf["features"]["webconnectivity_0.5"] = True
 
+    # select the default version of experiments that have more than one
+    conf["versions"] = {"web_connectivity": "v0.5"}
+
     conf["test_helpers"] = generate_test_helpers_conf()
 
     resp["tests"] = {
@@ -474,6 +478,11 @@ def probe_geoip(
     """Looks up probe CC, ASN, network name using GeoIP, prepare
     response dict
     """
+    # Probes that leave geolocation to us send ZZ, or XX (probe-multiplatform
+    # since 6.1.0), with AS0
+    if probe_cc == "XX":
+        probe_cc = "ZZ"
+
     db_probe_cc = "ZZ"
     db_asn = "AS0"
     db_probe_network_name = None
@@ -673,7 +682,8 @@ class GeoLookupResult(BaseModel):
 
 class GeoLookupRequest(BaseModel):
     addresses: List[IPvAnyAddress] = Field(
-        description="list of IPv4 or IPv6 address to geolookup"
+        description="list of IPv4 or IPv6 address to geolookup",
+        examples=[["8.8.8.8", "2001:4860:4860::8888"]],
     )
 
 
@@ -757,10 +767,28 @@ class RegisterResponse(BaseModel):
 # TODO: choose a better name for this endpoint
 @router.post("/sign_credential", tags=["anonymous_credentials"])
 def sign_credential(
-    register_request: RegisterRequest, manifest: ManifestDep, settings: SettingsDep
+    register_request: RegisterRequest,
+    manifest: ManifestDep,
+    settings: SettingsDep,
+    x_protocol_version: str = Header(
+        default="0.1.0",
+        description="`ooniauth-core` protocol version used by the probe. "
+        "Defaults to 0.1.0, the original version, when not sent",
+    ),
 ) -> RegisterResponse:
     if register_request.manifest_version != manifest.meta.version:
         _raise_manifest_not_found(register_request.manifest_version)
+
+    version_error = _check_protocol_version(x_protocol_version, settings)
+    if version_error is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": version_error,
+                "message": f"Unsupported protocol version: {x_protocol_version}. "
+                f"Minimum supported: {settings.minimum_anonc_protocol_version}",
+            },
+        )
 
     protocol_state = ServerState.from_creds(
         manifest.manifest.public_parameters, settings.anonc_secret_key
@@ -976,7 +1004,9 @@ async def submit_measurement(
             try:
                 url = f"{fastpath_url}/{msmt_uid}"
 
-                resp = await run_in_threadpool(client.post, url, data=data_bin)
+                resp = await run_in_threadpool(
+                    client.post, url, data=data_bin, timeout=settings.fastpath_timeout
+                )
                 with resp:
                     resp.raise_for_status()
                 Metrics.SEND_FASTPATH_CNT.labels(
@@ -987,12 +1017,13 @@ async def submit_measurement(
                 break
 
             except Exception as e:
+                Metrics.FASTPATH_INSTANCE_FAILURE.labels(
+                    instance=fastpath_url
+                    ).inc()
                 log.exception(
                     f"[{i + 1} / {len(fastpath_urls)}] Unable to send measurement to fastpath "
                     f"({fastpath_url}): {e}"
                 )
-
-        Metrics.SEND_FASTPATH_CNT.labels(status="fail", instance="NA").inc()
 
     if success:
         # Geoip anomaly detection runs only when the measurement was successfully
@@ -1023,7 +1054,9 @@ async def submit_measurement(
             report_id = rid
         )
 
-    Metrics.SEND_FASTPATH_CNT.labels(status="fail").inc()
+    Metrics.SEND_FASTPATH_CNT.labels(status="fail", instance="NA").inc()
+    log.error(f"Unable to send report to fastpath. measurement_uid: {msmt_uid}")
+    Metrics.MISSED_MSMNTS.inc()
 
     # wasn't possible to send msmnt to fastpath, try to send it to s3
     ts_prefix = now.strftime("%Y%m%d%H")
@@ -1037,15 +1070,20 @@ async def submit_measurement(
         )
     except Exception as exc:
         log.error(f"Unable to upload measurement to s3. Error: {exc}")
-        Metrics.SEND_S3_FAILURE.inc()
+        Metrics.SEND_S3_CNT.labels(status="fail").inc()
+        # The measurement is stored nowhere: a 5xx tells the probe to keep
+        # it and submit it again
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": "submission_delivery_failed"},
+        )
 
-    log.error(f"Unable to send report to fastpath. measurement_uid: {msmt_uid}")
-    Metrics.MISSED_MSMNTS.inc()
+    Metrics.SEND_S3_CNT.labels(status="ok").inc()
     return SubmitMeasurementResponse(
         measurement_uid=msmt_uid,
         verification_status=verification_status,
         submit_response=submit_response,
-        error=submit_error or "submission_delivery_failed",
+        error=submit_error,
         report_id = rid
     )
 
@@ -1094,21 +1132,9 @@ def _verify_submit(
         return VerificationStatus.UNVERIFIED, "incomplete_anonc_fields", None
 
     # Check protocol version
-    try:
-        probe_version_tup = _parse_version_tuple(submit_request.protocol_version)
-        min_version_tup = _parse_version_tuple(
-            settings.minimum_anonc_protocol_version
-        )
-
-        if probe_version_tup < min_version_tup:
-            log.error(f"Probe version too old: {submit_request.protocol_version} < {settings.minimum_anonc_protocol_version}")
-            return VerificationStatus.UNVERIFIED, "protocol_version_too_old", None
-
-    except Exception as e:
-        log.error(f"Unable to parse version string. probe version = {submit_request.protocol_version}, "
-        f"minimum protocol version = {settings.minimum_anonc_protocol_version}. Error: {e}"
-        )
-        return VerificationStatus.UNVERIFIED, "invalid_protocol_version", None
+    version_error = _check_protocol_version(submit_request.protocol_version, settings)
+    if version_error is not None:
+        return VerificationStatus.UNVERIFIED, version_error, None
 
     # Get the age range and minimum measurement count for this request
     age_range, min_msm_count = get_ranges_from_policy(
@@ -1170,6 +1196,29 @@ def _clear_sensitive_data(data : dict[str, Any]):
 
 def _parse_version_tuple(version: str) -> tuple[int, ...]:
     return tuple(int(n) for n in version.split("."))
+
+
+def _check_protocol_version(probe_version: str, settings: Settings) -> str | None:
+    """
+    Checks the probe's protocol version against the minimum supported one.
+
+    Returns None if supported, otherwise an error string:
+    "protocol_version_too_old" or "invalid_protocol_version"
+    """
+    try:
+        probe_version_tup = _parse_version_tuple(probe_version)
+        min_version_tup = _parse_version_tuple(settings.minimum_anonc_protocol_version)
+    except Exception as e:
+        log.error(f"Unable to parse version string. probe version = {probe_version}, "
+        f"minimum protocol version = {settings.minimum_anonc_protocol_version}. Error: {e}"
+        )
+        return "invalid_protocol_version"
+
+    if probe_version_tup < min_version_tup:
+        log.error(f"Probe version too old: {probe_version} < {settings.minimum_anonc_protocol_version}")
+        return "protocol_version_too_old"
+
+    return None
 
 def get_ranges_from_policy(
     policy: List[PolicyEntry], probe_cc: str, probe_asn: str
