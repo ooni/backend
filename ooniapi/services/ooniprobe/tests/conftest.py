@@ -100,6 +100,18 @@ def client_with_bad_settings():
     yield client
 
 
+@pytest.fixture
+def client_with_clickhouse_down():
+    """ A client with a clickhouse that is always down
+    """
+    CLICKHOUSE_DOWN = "clickhouse://localhost:1/default"
+    app.dependency_overrides[get_settings] = make_override_get_settings(
+            clickhouse_url=CLICKHOUSE_DOWN
+            )
+    client = TestClient(app)
+    yield client
+
+
 JWT_ENCRYPTION_KEY = "super_secure"
 
 
