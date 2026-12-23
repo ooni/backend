@@ -9,17 +9,14 @@ a tuned run can be compared byte for byte.
 
 import hashlib
 import os
-import re
 from datetime import date
 from pathlib import Path
 
 from oonimeasurements.routers.private import TEST_GROUPS
 
+from .. import devops_schema
 from .production_shape import COUNTRIES as COUNTRY_SHAPE, TESTS as TEST_SHAPE
 
-TESTS_DIR = Path(__file__).parent.parent
-INITDB_DIR = TESTS_DIR / "fixtures" / "initdb"
-MIGRATIONS_DIR = TESTS_DIR / "migrations"
 
 DAYS = int(os.environ.get("OONI_BENCH_DAYS", 180))
 if DAYS < 2:
@@ -69,22 +66,9 @@ def _shape_files():
     yield Path(__file__).parent / "production_shape.py"
 
 
-def _schema_files():
-    yield INITDB_DIR / "01-scheme.sql"
-    yield INITDB_DIR / "03-faulty-msm-detection.sql"
-    # numeric order, so 10_ follows 9_
-    yield from sorted(MIGRATIONS_DIR.iterdir(), key=lambda p: int(p.name.split("_", 1)[0]))
-
-
 def _ddl_statements():
-    for path in _schema_files():
-        lines = [l for l in path.read_text().split("\n") if not l.startswith("--")]
-        for stmt in "\n".join(lines).split(";"):
-            stmt = stmt.strip()
-            # data fixtures are not part of the schema
-            if not stmt or stmt.upper().startswith("INSERT"):
-                continue
-            yield re.sub(r"\bdefault\.", "", stmt)
+    # production's tables, unreplicated so that any server can hold them
+    return list(devops_schema.statements(devops_schema.unreplicated(devops_schema.schema_sql())))
 
 
 def schema_fingerprint() -> str:

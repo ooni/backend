@@ -1,15 +1,20 @@
 version: "2"
 services:
   clickhouse:
-    image: "clickhouse/clickhouse-server:25.2"
+    # production's version
+    image: "clickhouse/clickhouse-server:25.3.14.14"
+    hostname: clickhouse
     ports:
       - "9000"
     volumes:
       - ./fixtures:/fixtures
-      - ./fixtures/initdb:/docker-entrypoint-initdb.d/
+      - ./fixtures/initdb:/initdb:ro
+      - ./clickhouse/cluster.xml:/etc/clickhouse-server/config.d/cluster.xml:ro
     environment:
       CLICKHOUSE_PASSWORD: test
       CLICKHOUSE_USER: test
+    ulimits:
+      nofile: 262144
   valkey:
     image: "valkey/valkey"
     ports:
