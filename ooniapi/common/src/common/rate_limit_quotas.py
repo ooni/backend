@@ -17,6 +17,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .clickhouse_utils import insert_click
 from .apiauth.tokens import TOKEN_PREFIX, ApiTokenCache, CachedToken
+from .utils import TrustedProxies, client_ipaddr
 
 log = logging.getLogger(__name__)
 
@@ -98,6 +99,7 @@ class RateLimiterMiddleware:
         rate_limits: str = DEFAULT_LIMITS,
         whitelisted_ipaddrs: List[str] = [],
         unmetered_pages: List[str] = [],
+        trusted_proxies: List[str] = [],
         postgresql_url: Optional[str] = None,
         clickhouse_url: Optional[str] = None,
         api_token_cache_ttl: int = 60,
@@ -112,6 +114,7 @@ class RateLimiterMiddleware:
                 self._unmetered_pages.add(p)
 
         self.whitelisted_ipaddrs = whitelisted_ipaddrs
+        self.trusted_proxies = TrustedProxies(trusted_proxies)
         if valkey_url.startswith("memory"):
             self.limits_storage = MemoryStorage()
         else:
@@ -130,13 +133,9 @@ class RateLimiterMiddleware:
 
     def get_client_ipaddr(self, scope: Scope, receive: Receive) -> str:
         request = Request(scope, receive)
-
         headers = Headers(scope=scope)
-        x_forwarded_for = headers.get("X-Forwarded-For")
-        if x_forwarded_for:
-            return x_forwarded_for.split(",")[0].strip()
-
-        return request.client.host
+        peer = request.client.host if request.client else None
+        return client_ipaddr(headers.getlist("X-Forwarded-For"), peer, self.trusted_proxies)
 
     def get_api_token(self, scope: Scope) -> Optional[str]:
         """

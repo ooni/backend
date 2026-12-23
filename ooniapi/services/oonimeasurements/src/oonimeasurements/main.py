@@ -162,6 +162,7 @@ def setup_rate_limiter(app: FastAPI, settings: Settings):
         # Token usage isn't recorded without a clickhouse url
         clickhouse_url=settings.clickhouse_url if settings.api_token_usage_enabled else None,
         api_token_cache_ttl=settings.api_token_cache_ttl,
+        trusted_proxies=settings.trusted_proxies,
     )
 
 

@@ -194,7 +194,7 @@ def token_client(token_app):
     # Otherwise the async valkey connection pool breaks 
     # between requests.
     # Each test gets its own address, so IP quota isn't shared between tests
-    headers = {"X-Forwarded-For": "10.0.0." + secrets.token_hex(4)}
+    headers = {"X-Forwarded-For": "10." + ".".join(str(secrets.randbelow(256)) for _ in range(3))}
     with TestClient(token_app, headers=headers) as client:
         yield client
 
